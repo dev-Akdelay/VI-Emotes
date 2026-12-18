@@ -374,6 +374,11 @@ struct Retarget {
     int arm_write_idx[2][3]{{-1, -1, -1}, {-1, -1, -1}}; // indices into `write` for L/R UpperArm, Forearm, Hand
     float arm_fa_rest_twist[2]{0.0f, 0.0f};           // L/R Forearm bind rest twist around +X (radians)
     bool arm_hinge_ok[2]{false, false};               // true when anatomical 1-DOF elbow hinge projection applies
+    // v1.2.1: the v1.2 runtime arm corrections are opt-in (vi-emotes-pose.ini [arms]). Left off they
+    // restore v1.1.1's arm retargeting: forearm twist / upper-arm roll and clavicle shrugs come from the
+    // clip exactly as authored (the clips are already hinge-cleaned offline by the converters).
+    bool use_elbow_hinge = false;    // force 1-DOF elbow hinge + GTA VI bind forearm twist (v1.2)
+    bool use_clavicle_clamp = false; // soft-cap clavicles at ~32 deg from GTA VI bind (v1.2)
     std::vector<int> leg_chain;    // ancestors + leg_bones in parents-first order
     std::vector<int> body_chain;   // ancestors + write + leg_chain in parents-first order
     float leg_length = 0.0f;
@@ -966,7 +971,7 @@ struct Retarget {
         // Strips any off-plane elbow bend or forearm axial twist out of SKEL_L/R_Forearm
         // (matching RAGE's native forearm hinge so elbows and forearms never candy-wrapper
         // or bend sideways), while preserving exact 3D elbow/wrist positions and Hand orientation.
-        if (clip.version >= 3) {
+        if (clip.version >= 3 && (use_elbow_hinge || use_clavicle_clamp)) {
             auto axis_angle = [](V3 ax, float rad) -> Q {
                 const float h = 0.5f * rad;
                 const float sh = std::sin(h);
@@ -1014,7 +1019,7 @@ struct Retarget {
                 // Soft-clamp exaggerated cartoon clavicle shrugs (> 15 deg from GTA VI bind_rot,
                 // smoothly capped ~32 deg) while keeping world[UpperArm] unchanged so arms stay exact
                 // and shoulders never rip out of the socket on GTA VI's realistic human rig.
-                if (has_real_fa_bind) {
+                if (use_clavicle_clamp && has_real_fa_bind) {
                     const int wi_c = arm_clav_write_idx[side];
                     const int bc_b = arm_clav[side];
                     if (wi_c >= 0 && bc_b >= 0 && (!writable || writable[wi_c])) {
@@ -1046,7 +1051,7 @@ struct Retarget {
                         }
                     }
                 }
-                if (fix_w <= 1e-4f)
+                if (!use_elbow_hinge || fix_w <= 1e-4f)
                     continue;
                 const V3 u = norm(rotate(w_ua, V3{1, 0, 0}));
                 const V3 f = norm(rotate(w_fa, V3{1, 0, 0}));

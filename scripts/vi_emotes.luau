@@ -60,6 +60,7 @@ local DEFAULTS = {
     sync_radius = 500,       -- metres (full streaming radius)
     sync_max = 500,          -- people at most (full rendered crowd)
     cancel_on_move = true,
+    lock_rotation = true,    -- the character keeps facing where the emote started when you turn the camera
     music = true,            -- play the emote's music
     music_volume = 1.0,      -- 0.25 .. 2
     ui_sounds = true,        -- wheel tick / open / play sounds
@@ -71,6 +72,8 @@ local DEFAULTS = {
 }
 
 local settings = {}
+-- v1.2.1 additions live in one table: the main chunk is at Luau's 200-local limit
+local vx: any = {}
 for k, v in pairs(DEFAULTS) do
     settings[k] = v
 end
@@ -306,6 +309,10 @@ local guest_list = {}       -- same handles, in order
 local injured_until: { [string]: number } = {} -- cooldown for hit/run-over NPCs so they ragdoll/die naturally
 local sync_emote = nil      -- what the guests dance
 local sync_on = false       -- NPC sync (Y): guests keep dancing after you stop
+vx.guest_diag_t = 0      -- Party Mode diagnostics: guest summary every 5 s
+vx.fallback_counts = {}
+vx.stale_pending = {}  -- guests the plugin says the game stopped animating
+vx.stale_stats = { forced = 0, on_screen = 0, near = 0, mid = 0, far = 0 }
 
 local function toast(text: string)
     ui.toast = text
@@ -456,6 +463,48 @@ local function set_ik_enabled(h: string, on: boolean)
     call("PED::SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT", "h,b->", h, on)
     if not on then
         call("TASK::TASK_CLEAR_LOOK_AT", "h->", h)
+    end
+end
+
+-- Re-asserted EVERY frame while a posed emote plays: GTA VI stores "no ambient / base idle /
+-- gesture anims" as per-frame ped reset bits (component +0xE58, bits 16 and 35), so setting them only
+-- every 0.15 s left ~8 of 9 frames open and the standing idle stances (crossed arms, hands on hips...)
+-- still kicked in under the emote and twisted the arm helpers on the next switch.
+function vx.hold_idle_block(h: string)
+    call("PED::SET_PED_CAN_PLAY_AMBIENT_ANIMS", "h,b->", h, false)
+    call("PED::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS", "h,b->", h, false)
+    call("PED::SET_PED_CAN_PLAY_GESTURE_ANIMS", "h,b->", h, false)
+end
+
+-- The standing idle stances are not "ambient anims": GTA VI drives them from two persistent ped
+-- config flags (ePedScriptConfigFlags, names read from the game's own enum table):
+-- 739 PCF_BlockFidgets and 903 PCF_IgnorePlayWaitStancesInPlace. Held on while a posed emote
+-- plays, and put back to what they were when it ends.
+vx.IDLE_CFG = { 739, 903 }
+vx.idle_cfg_ped = nil
+vx.idle_cfg_prev = {}
+
+function vx.idle_cfg_restore()
+    local h = vx.idle_cfg_ped
+    vx.idle_cfg_ped = nil
+    if h and exists(h) then
+        for _, id in ipairs(vx.IDLE_CFG) do
+            call("PED::SET_PED_CONFIG_FLAG", "h,i32,b->", h, id, vx.idle_cfg_prev[id] == true)
+        end
+    end
+end
+
+function vx.idle_cfg_hold(h: string)
+    if vx.idle_cfg_ped ~= h then
+        vx.idle_cfg_restore()
+        vx.idle_cfg_ped = h
+        for _, id in ipairs(vx.IDLE_CFG) do
+            local ok, v = call("PED::GET_PED_CONFIG_FLAG", "h,i32->b", h, id)
+            vx.idle_cfg_prev[id] = ok and v == true
+        end
+    end
+    for _, id in ipairs(vx.IDLE_CFG) do
+        call("PED::SET_PED_CONFIG_FLAG", "h,i32,b->", h, id, true)
     end
 end
 
@@ -1314,6 +1363,17 @@ local function yield_tick()
     end
 end
 
+vx.guard_errors = 0
+function vx.guarded(what: string, fn: (...any) -> ...any, ...: any)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        vx.guard_errors += 1
+        if vx.guard_errors <= 5 or vx.guard_errors % 100 == 0 then
+            vise.log(TAG .. `{what} failed (#{vx.guard_errors}): ` .. string.sub(tostring(err), 1, 160))
+        end
+    end
+end
+
 local function has_user_job(): boolean
     for _, j in ipairs(jobs) do
         if j.kind ~= "fallback" then
@@ -1541,6 +1601,16 @@ local function watch_guests(ped: string?)
 
     local checked: { [string]: boolean } = {}
     local dropped = false
+    local done = 0
+    -- each guest costs ~15-25 native calls: yield regularly so a big crowd never runs this tick
+    -- handler past VISE's 120k-safepoint budget (an overrun stops the handler for good: no more
+    -- NPC upkeep, and Y / wheel jobs are never processed again until the script reloads)
+    local function pace()
+        done += 1
+        if done % 20 == 0 then
+            yield_tick()
+        end
+    end
 
     -- 1) Always check nearby visible guests (within 45m, up to 35 closest)
     local near_done = 0
@@ -1551,6 +1621,7 @@ local function watch_guests(ped: string?)
             if not maintain_one_guest(h, g, px, py, pz, r2, drop_r2) then
                 dropped = true
             end
+            pace()
             near_done += 1
             if near_done >= 35 then
                 break
@@ -1573,6 +1644,7 @@ local function watch_guests(ped: string?)
                 if not maintain_one_guest(h, g, px, py, pz, r2, drop_r2) then
                     dropped = true
                 end
+                pace()
             else
                 dropped = true
             end
@@ -1618,16 +1690,18 @@ local function recruit(ped: string)
     end
     guest_list = kept
 
-    -- Gather all eligible on-foot NPCs in range (skipping already-recruited guests immediately!)
+    -- Pass 1 (cheap, 1 native per ped): everyone in range, skipping already-recruited guests.
+    -- The 10+ eligibility natives run only in pass 2, lazily, for the closest candidates we actually
+    -- take. Both passes yield regularly: a 500 m / 500-ped crowd used to run this non-yielding scan
+    -- past VISE's 120k-safepoint budget, which stops the whole worker tick handler for good (NPCs
+    -- left frozen half-recruited, upkeep gone, and Y / wheel jobs never processed again).
+    local emote = sync_emote
     local scanned = all_world_peds(ped, px, py :: number, pz :: number)
     local candidates: { { h: string, d2: number } } = {}
-    for _, h in ipairs(scanned) do
+    for i, h in ipairs(scanned) do
         if h ~= ped
             and not guests[h]
             and not (injured_until[h] and sync_clock < injured_until[h])
-            and not flag("PED::IS_PED_A_PLAYER", h)
-            and flag("PED::IS_PED_HUMAN", h)
-            and can_recruit_guest(h)
         then
             local x, y, z = coords(h)
             if x then
@@ -1638,14 +1712,38 @@ local function recruit(ped: string)
                 end
             end
         end
+        if i % 80 == 0 then
+            yield_tick()
+        end
+    end
+    if sync_emote ~= emote then
+        return
     end
     table.sort(candidates, function(a, b)
         return a.d2 < b.d2
     end)
 
     local recruited_now = 0
+    local checks = 0
     local MAX_PER_PASS = 60
     for _, cand in ipairs(candidates) do
+        if sync_emote ~= emote then
+            return
+        end
+        checks += 1
+        if checks % 25 == 0 then
+            yield_tick()
+            if sync_emote ~= emote then
+                return
+            end
+        end
+        if guests[cand.h]
+            or flag("PED::IS_PED_A_PLAYER", cand.h)
+            or not flag("PED::IS_PED_HUMAN", cand.h)
+            or not can_recruit_guest(cand.h)
+        then
+            continue
+        end
         if recruited_now >= MAX_PER_PASS then
             -- More NPCs still waiting in the area: grab the next batch almost immediately
             recruit_t = math.max(recruit_t, RESCAN_INTERVAL - 0.08)
@@ -1702,6 +1800,9 @@ local function recruit(ped: string)
             }
             table.insert(guest_list, h)
             recruited_now += 1
+            if recruited_now % 12 == 0 then
+                yield_tick()
+            end
         else
             lock_guest_state(h, false, true)
         end
@@ -1780,6 +1881,52 @@ local function stop_player(ped: string?)
     walking = false
     ui.walking = false
     ui.playing = nil
+end
+
+-- Rotation lock: while a posed emote plays the player has no task of its own, so GTA VI's on-foot
+-- player control keeps turning the character toward the camera when you look around. Stop it at the
+-- source: a scripted stand-still task replaces that control task for as long as the emote plays
+-- (movement keys are read by this script, so stopping / walking still works). It is dropped while a
+-- walking emote walks, when the setting is OFF, and with "Movement cancels emote" OFF while you move.
+-- A heading hold stays behind it as a safety net (it does nothing while the task holds).
+vx.heading_lock = nil
+vx.heading_ped = nil
+vx.rot_task_ped = nil
+
+function vx.release_rotation(clear: boolean)
+    local h = vx.rot_task_ped
+    vx.rot_task_ped = nil
+    vx.heading_lock = nil
+    if h and clear and exists(h) then
+        clear_tasks(h, false)
+    end
+end
+
+function vx.hold_rotation(ped: string, moving: boolean)
+    local moving_free = not settings.cancel_on_move and moving
+    if not settings.lock_rotation or walking or moving_free then
+        if vx.rot_task_ped then
+            vx.release_rotation(true)
+        end
+        vx.heading_lock = nil
+        return
+    end
+    if vx.rot_task_ped ~= ped then
+        call("TASK::TASK_STAND_STILL", "h,i32->", ped, -1)
+        vx.rot_task_ped = ped
+        vx.heading_lock = heading(ped)
+        vx.heading_ped = ped
+        return
+    end
+    if vx.heading_lock == nil or vx.heading_ped ~= ped then
+        vx.heading_lock = heading(ped)
+        vx.heading_ped = ped
+        return
+    end
+    local d = (heading(ped) - (vx.heading_lock :: number) + 540) % 360 - 180
+    if math.abs(d) > 1.0 then
+        call("ENTITY::SET_ENTITY_HEADING", "h,f32->", ped, vx.heading_lock)
+    end
 end
 
 local function do_play(emote, from_sync: boolean?)
@@ -1969,6 +2116,10 @@ local function do_fallback(h: string, clip: string, reason: string?)
         return
     end
     local g = guests[h]
+    if g then
+        local key = if reason and reason ~= "" then reason else "prep"
+        vx.fallback_counts[key] = (vx.fallback_counts[key] or 0) + 1
+    end
     if g and g.posed and sync_emote then
         pose_stop(h)
         g.posed = false
@@ -2007,6 +2158,17 @@ vise.events.on("vi_emotes:pose_status", function(msg: any)
         local d = tonumber(msg.delta)
         if ui.wheel_open and d and d ~= 0 then
             wheel_scroll += math.floor(d)
+        end
+    elseif msg.cmd == "stale" and type(msg.list) == "string" then
+        for hex in string.gmatch(msg.list, "%x+") do
+            if #hex == 32 then
+                local h = string.gsub(hex, "%x%x", function(byte)
+                    return string.char(tonumber(byte, 16) :: number)
+                end)
+                if guests[h] then
+                    vx.stale_pending[h] = true
+                end
+            end
         end
     elseif msg.cmd == "peds" and type(msg.list) == "string" then
         if msg.first == "1" then
@@ -2198,6 +2360,10 @@ if MenuBridge then
         end)
         main_page:add_toggle("cancel_on_move", "Movement cancels emote", "A, S, D, SPACE stop the emote (W walks during traversal emotes).", settings.cancel_on_move, function(on)
             settings.cancel_on_move = on
+            save_settings()
+        end)
+        main_page:add_toggle("lock_rotation", "Lock rotation during emotes", "The character keeps facing the same way while you turn the camera (walking emotes turn while they walk).", settings.lock_rotation, function(on)
+            settings.lock_rotation = on
             save_settings()
         end)
         main_page:add_toggle("extra_pages", "Extra wheel pages", "Append GTA scenario dances and legacy pages at the end of the wheel.", settings.extra_pages, function(on)
@@ -2777,6 +2943,9 @@ vise.on_tick(function(dt: number)
     local processed = 0
     while #jobs > 0 do
         local job = table.remove(jobs, 1)
+        -- one failing job must never stop this worker handler (VISE retires a handler on any
+        -- runtime error, after which Y / wheel / reset would silently do nothing)
+        vx.guarded("job " .. tostring(job.kind), function()
         if job.kind == "play" then
             do_play(job.emote)
         elseif job.kind == "stop" then
@@ -2794,6 +2963,7 @@ vise.on_tick(function(dt: number)
         elseif job.kind == "music_off" then
             music_stop()
         end
+        end)
         processed += 1
         if processed % 40 == 0 and #jobs > 0 then
             yield_tick()
@@ -2806,10 +2976,84 @@ vise.on_tick(function(dt: number)
         return
     end
 
+    if vx.idle_cfg_ped and not (current and current_posed and ped == vx.idle_cfg_ped) then
+        vx.idle_cfg_restore()
+    end
+    if (vx.rot_task_ped or vx.heading_lock) and not (current and current_posed) then
+        -- emote over: drop the stand-still task (a GTA-dance emote replaced it already: keep that)
+        vx.release_rotation(current == nil)
+    end
+    if next(vx.stale_pending) ~= nil then
+        -- Diagnostics only: vi-emotes-pose re-arms stale NPC slots itself (1.0.23). Touching the
+        -- transform / unfreezing did not help (tested), and PED::FORCE_PED_AI_AND_ANIMATION_UPDATE must
+        -- NOT be used: it crashes the game on reduced-LOD peds (null anim component, write at +0xE5A).
+        local px, py, pz = nil, nil, nil
+        if ped then
+            px, py, pz = coords(ped)
+        end
+        for h in pairs(vx.stale_pending) do
+            local g = guests[h]
+            if g and g.posed then
+                vx.stale_stats.forced += 1
+                if flag("ENTITY::IS_ENTITY_ON_SCREEN", h) then
+                    vx.stale_stats.on_screen += 1
+                end
+                local gx, gy, gz = coords(h)
+                if gx and px then
+                    local dx, dy, dz = gx - px, (gy :: number) - (py :: number), (gz :: number) - (pz :: number)
+                    local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    if d < 30 then
+                        vx.stale_stats.near += 1
+                    elseif d < 100 then
+                        vx.stale_stats.mid += 1
+                    else
+                        vx.stale_stats.far += 1
+                    end
+                end
+            end
+        end
+        table.clear(vx.stale_pending)
+    end
+    if sync_on or #guest_list > 0 then
+        vx.guest_diag_t += step
+        if vx.guest_diag_t >= 5.0 then
+            vx.guest_diag_t = 0
+            local posed, gta, retry = 0, 0, 0
+            for _, gh in ipairs(guest_list) do
+                local gs = guests[gh]
+                if gs then
+                    if gs.posed then
+                        posed += 1
+                    else
+                        gta += 1
+                    end
+                    if gs.retry_pose then
+                        retry += 1
+                    end
+                end
+            end
+            local fbs = ""
+            for k, v in pairs(vx.fallback_counts) do
+                fbs ..= ` {k}={v}`
+            end
+            table.clear(vx.fallback_counts)
+            if fbs == "" then
+                fbs = " none"
+            end
+            vise.log(TAG .. `guests {#guest_list}: custom pose {posed}, gta dance {gta} (retry {retry}); fallbacks last 5 s:{fbs}`)
+            vise.log(TAG .. `frozen guests last 5 s: {vx.stale_stats.forced} (on screen {vx.stale_stats.on_screen}; <30 m {vx.stale_stats.near}, 30-100 m {vx.stale_stats.mid}, >100 m {vx.stale_stats.far})`)
+            vx.stale_stats.forced, vx.stale_stats.on_screen, vx.stale_stats.near, vx.stale_stats.mid, vx.stale_stats.far = 0, 0, 0, 0, 0
+        end
+    end
+
     if current and ped then
         current_t += step
         if current_posed then
             set_ik_enabled(ped, false)
+            vx.hold_idle_block(ped)
+            vx.idle_cfg_hold(ped)
+            local mv_fwd, mv_other = move_keys()
+            vx.hold_rotation(ped, mv_fwd or mv_other)
         end
         if current.walk and current_posed then
             tick_walk(ped, current, walking)
@@ -2836,7 +3080,7 @@ vise.on_tick(function(dt: number)
             end
         end
         if sync_emote and #guest_list > 0 then
-            watch_guests(ped)
+            vx.guarded("watch_guests", watch_guests, ped)
         end
     end
     sync_clock += step
@@ -2844,7 +3088,7 @@ vise.on_tick(function(dt: number)
     if recruit_t >= RESCAN_INTERVAL then
         recruit_t = 0
         if ped and sync_emote and (current or sync_on or #guest_list > 0) then
-            recruit(ped) -- full-area rescan: newly spawned / arrived / unbusy NPCs join in sync
+            vx.guarded("recruit", recruit, ped) -- full-area rescan: newly spawned / arrived / unbusy NPCs join in sync
         end
     end
 end)
@@ -3009,7 +3253,7 @@ end
 -- at alpha 0) so scrolling across wheel pages never decodes 8 PNGs synchronously on the render thread.
 local prewarm_list: { string } = {}
 local prewarm_idx = 1
-do
+;(function() -- own frame: keeps these temporaries out of the main chunk's 200 registers
     local seen_tex: { [string]: boolean } = {}
     local function push_tex(p: string?)
         if type(p) == "string" and p ~= "" and not seen_tex[p] then
@@ -3024,7 +3268,7 @@ do
     for _, e in ipairs(rdr_emotes) do
         push_tex(e.icon)
     end
-end
+end)()
 
 vise.ui.on_hud(function()
     local ok, vw, vh = pcall(vise.ui.viewport_size)
