@@ -9,7 +9,7 @@ Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1
 
 ## Features
 
-- **157 Emotes (20 Wheel Pages)** retargeted onto GTA VI's live ped skeleton via a native C++20 pose engine (`vi-emotes-pose.asi 1.0.59`), including **28 new emotes in v2.0** (group emotes, squad emotes, moving group emotes, and solo Fortnite dances — see [`RELEASE_NOTES.md`](RELEASE_NOTES.md) for the full list).
+- **157 Emotes (20 Wheel Pages)** retargeted onto GTA VI's live ped skeleton via a native C++20 pose engine (`vi-emotes-pose.asi 1.0.64`), including **28 new emotes in v2.0** (group emotes, squad emotes, moving group emotes, and solo Fortnite dances — see [`RELEASE_NOTES.md`](RELEASE_NOTES.md) for the full list).
 - **Group Emotes & Squad Formations**: 2-player synced emotes (**You Never Can Tell**, **Bear Hug**, **High Five**, **Fusion! Hah!!**, **Last Forever**, **Shake & Split**, **Feel It**, **Fist Bump**, **Boop!**, **Illegal**, **Bazooka**, **Business Up Front**), 5-player **Go Go Power Rangers**, and moving group emote **Toony Stride** with waiting poses, dedicated Jason ↔ Lucia calibration, 3D hand-contact IK, and fixed partner facing. Starting a group emote automatically turns Party Mode off.
 - **Conga Line (new in v2.0)**: start any moving emote (`W` on the wheel) and press **`C`** (or **`R3` + `D-Pad Up`** on controller) to have up to **50** nearby NPCs line up single file behind you and follow your path with foot-matched timing.
 - **v4 Clip Retarget, Foot IK & Smooth Stand ↔ Walk Switch**:
@@ -32,7 +32,8 @@ Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1
   - **Universal input gate**: while the wheel is open, inputs are blocked from other menus/mods (Kerosene, Menyoo, vise-menu), and `L1`/`R1` no longer open the weapon wheel.
   - **Context blocking**: phone disabled during emotes; wheel allowed while walking in shops but blocked during shop menus/counter interactions; blocked in scripted cameras/cutscenes (toggleable, ON by default).
   - **VISE 0.9.x wheel font fix** and overlay keep-alive for frame generation.
-  - Reorganised VISE menu (`40` emotes per page, guarded under VISE's 1024-value JSON cap).
+  - Reorganised VISE menu (`53` emotes per page, guarded under VISE's 1024-value JSON cap).
+  - **Weapon visibility toggles (v2.0.1)**: **`Hide back weapon during emotes`** (OFF by default — back-slung long guns stay visible) and **`Hide hand weapon during emotes`** (ON by default).
 - **Reset / Unstuck Button**: instant recovery (`R` on keyboard, `Square` / `X` on controller inside the wheel, or VISE menu) stops all audio, clears any stuck state, and releases all synced NPCs.
 
 ## Installation
@@ -50,7 +51,9 @@ Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1
 
 ### Step 2: Install VI Emotes
 
-1. Download **`VI-Emotes-v2.0.zip`** from the [Releases](https://github.com/skicarver522/VI-Emotes/releases) page (full package with `vi-emotes-pose.asi 1.0.59`, scripts, all 157 emotes, `.vian` clips, audio, icons, and wheel fonts).
+1. Download from the [Releases](https://github.com/skicarver522/VI-Emotes/releases) page:
+   - **Fresh install:** download **`VI-Emotes-v2.0.zip`** (full package with all 157 emotes, `.vian` clips, audio, icons, and wheel fonts), then extract **`VI-Emotes-v2.0.1-hotfix.zip`** on top of it.
+   - **Already on v2.0:** download **`VI-Emotes-v2.0.1-hotfix.zip`** and extract & overwrite.
 2. Extract the archive directly into your **VISE root folder** (VODKA root, or `bin/` on `larp-more-better`) so the files land in:
    ```
    plugins/vi-emotes-pose.asi
@@ -58,6 +61,7 @@ Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1
    scripts/vi_emotes.luau
    scripts/lib/vi_emotes_rdr.luau
    scripts/lib/vi_emotes_queue.luau
+   scripts/lib/vi_emotes_wpn.luau
    scripts/lib/vi_emotes_list.luau
    scripts/vi_emotes/LEGGIMI.txt
    scripts/vi_emotes/poses/*.vian
@@ -66,7 +70,7 @@ Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1
    vi_emotes/ui/fn/fonts/...
    ```
    *(The extra `vi_emotes/ui/fn/fonts/` copy at the VISE root is required so VISE 0.9.x resolves the wheel fonts correctly.)*
-3. Launch the game. Look for `vi-emotes-pose: ready (..., xaudio2 music ready, pause watcher ready)` and `[VI Emotes] body animations: vi-emotes-pose 1.0.59` in `vise.log`.
+3. Launch the game. Look for `vi-emotes-pose: ready (..., xaudio2 music ready, pause watcher ready)` and `[VI Emotes] body animations: vi-emotes-pose 1.0.64` in `vise.log`.
 
 ## Controls
 
@@ -141,7 +145,8 @@ poseplug\build\test_v4.exe path\to\v4_clip.vian
 - `scripts/vi_emotes.luau` — Wheel UI/HUD, keyboard/mouse/controller input, traversal locomotion, audio bridge, group emotes, Party Mode NPC sync, Reset/Unstuck, and VISE menu integration.
 - `scripts/lib/vi_emotes_rdr.luau` — 157-emote catalog metadata.
 - `scripts/lib/vi_emotes_queue.luau` — Moving group emotes & Conga Line formation/path-following controller.
-- `poseplug/src/plugin.cpp` — Native VISE plugin `1.0.59` (pose/fast-pose/expr/cloth hooks, universal input gate, DS4 Bluetooth HID bridge, mouse sniff, shop/cutscene hooks, spatial ped grid + pool scanner, off-thread XAudio2 music player, OS-level pause watcher, per-slot frame dedup).
+- `scripts/lib/vi_emotes_wpn.luau` — Per-emote weapon visibility & holster helper (back-slung / hand weapons).
+- `poseplug/src/plugin.cpp` — Native VISE plugin `1.0.64` (pose/fast-pose/expr/cloth hooks, prefix-group skeleton tracking, universal input gate with keep-alive watchdog, DS4 Bluetooth HID bridge, mouse sniff, shop/cutscene hooks, spatial ped grid + pool scanner, off-thread XAudio2 music player, OS-level pause watcher, per-slot frame dedup).
 - `poseplug/vi-emotes-pose.ini` — Default arm & finger tuning file shipped as `plugins/vi-emotes-pose.ini`.
 - `poseplug/src/pose_core.hpp` — Pure C++20 `.vian` v3/v4 loader, C1 cyclic loop closure, RAGE skeleton retargeter, circular Gaussian ground bias, 2-bone Foot IK, 3D Hand Contact IK, and game-palm finger handling.
 - `poseplug/test/` — Offline mathematical verification suite (`test_core.cpp`, `test_v3.cpp`, `test_v4.cpp`).

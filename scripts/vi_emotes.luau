@@ -69,6 +69,8 @@ local DEFAULTS = {
     sync_max = 500,          -- people at most (full rendered crowd)
     cancel_on_move = true,
     lock_rotation = true,    -- the character keeps facing where the emote started when you turn the camera
+    hide_back_weapon = false,-- the slung (back) weapon is hidden during emotes (off by default: stays visible)
+    hide_hand_weapon = true, -- a weapon in the hand is put away during emotes (on by default)
     music = true,            -- play the emote's music
     music_volume = 1.0,      -- 0.25 .. 2
     party_music_follow = true,-- in Party Mode, music keeps following the player after detaching (OFF = anchored where you danced)
@@ -546,13 +548,15 @@ end
 
 -- Disables GTA VI ambient/fidget/gesture idle overlays on the player during posed emotes
 -- so standing idle fidgets (after ~10-15s) never distort shoulder/forearm helper channels.
-local function set_player_anim_lock(h: string, locked: boolean)
+local function set_player_anim_lock(h: string, locked: boolean, clear_sec: boolean?)
     call("PED::SET_PED_CAN_PLAY_AMBIENT_ANIMS", "h,b->", h, not locked)
     call("PED::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS", "h,b->", h, not locked)
     call("PED::SET_PED_CAN_PLAY_GESTURE_ANIMS", "h,b->", h, not locked)
     if locked then
         call("PED::_RESET_PED_GESTURE_ANIMS", "h->", h)
-        call("TASK::CLEAR_PED_SECONDARY_TASK", "h->", h)
+        if clear_sec ~= false then
+            call("TASK::CLEAR_PED_SECONDARY_TASK", "h->", h)
+        end
     end
 end
 
@@ -3020,6 +3024,7 @@ end
 
 vx.WALK_BLEND = "0.6" -- s: the walk <-> stand switch of moving emotes (you and the partners)
 -- Moving group emotes (Toony Stride and its 50-person queue): lib/vi_emotes_queue.luau
+vx.wpn = require("vi_emotes_wpn")
 require("vi_emotes_queue")(vx, {
     call = call, coords = coords, heading = heading, flag = flag, pose_play = pose_play, TAG = TAG,
     current = function()
@@ -3514,6 +3519,7 @@ local function stop_player(ped: string?)
     if target then
         prop_stop(target)
         vx.hand_ik_clear(target)
+        if vx.wpn then vx.wpn.restore(target) end
     end
     if ped and ped ~= target then
         prop_stop(ped)
@@ -3615,10 +3621,11 @@ local function do_play(emote, from_sync: boolean?)
         wait_solo = wx ~= nil and #vx.group_candidates(ped, wx, wy :: number, wz :: number) == 0
     end
     if posed then
+        if vx.wpn then vx.wpn.stow(ped, settings.hide_hand_weapon, settings.hide_back_weapon) end
         if not current then
             clear_tasks(ped, true)
         end
-        set_player_anim_lock(ped, true)
+        set_player_anim_lock(ped, true, not (current and current_posed))
         set_ik_enabled(ped, false)
         local played_clip = if wait_solo then emote.solo else vx.pick_group_player_clip(ped, emote)
         if wait_solo then
@@ -3637,6 +3644,7 @@ local function do_play(emote, from_sync: boolean?)
             set_player_anim_lock(ped, false)
         end
         if not start_scenario(ped, emote.hash or DEFAULT_DANCE) then
+            if vx.wpn then vx.wpn.restore(ped) end
             current = nil
             ui.playing = nil
             music_stop()
@@ -3713,6 +3721,7 @@ local function do_reset()
     if vx.set_weapon_wheel_lock then
         vx.set_weapon_wheel_lock(false)
     end
+    if vx.wpn then vx.wpn.restore(nil) end
     vx.group_release()
     vx.group_waiting = nil
     vx.idle_cfg_restore()
@@ -4276,6 +4285,14 @@ if MenuBridge then
             settings.lock_rotation = on
             save_settings()
         end)
+        main_page:add_toggle("hide_back_weapon", "Hide back weapon during emotes", "Weapons carried on your body (back sling, holsters) are hidden while you emote and comes back when the emote ends (OFF = stays visible). Applies from the next emote.", settings.hide_back_weapon, function(on)
+            settings.hide_back_weapon = on
+            save_settings()
+        end)
+        main_page:add_toggle("hide_hand_weapon", "Hide hand weapon during emotes", "A weapon in your hand is put away while you emote and given back when the emote ends (OFF = stays in your hand). Applies from the next emote.", settings.hide_hand_weapon, function(on)
+            settings.hide_hand_weapon = on
+            save_settings()
+        end)
 
         -- Audio
         main_page:add_action("hdr_audio", "--- AUDIO ---", "Emote music playback, volume, and wheel UI sound effects.", function() end)
@@ -4334,10 +4351,11 @@ if MenuBridge then
             save_settings()
         end)
 
-        -- the emotes, 40 to a page. VISE drops the WHOLE combined menu JSON past 1024 values (it then keeps
+        -- the emotes, 53 to a page (3 pages for 157: one menu fewer than 40 a page, so the two
+        -- weapon toggles fit). VISE drops the WHOLE combined menu JSON past 1024 values (it then keeps
         -- showing the last one that fit): root 2, a menu 5, an action 5, a toggle 6. The settings page
         -- always goes in; emote pages that would not fit are left out (logged)
-        local per = 40
+        local per = 53
         local used = 2 + 5
         for _, it in ipairs(main_page._items) do
             used += if it.kind == "toggle" then 6 else 5
@@ -4588,21 +4606,18 @@ function vx.set_weapon_wheel_lock(locked: boolean)
     if not vise.native.available() then
         return
     end
+    -- 2.0.1: no _DISABLE/_ENABLE_WEAPON_SELECTION_FOR_PED any more: each toggle made the game take the
+    -- slung (back) weapon off the skeleton (902 <-> 904 bones in the log). The weapon controls stay
+    -- blocked by DISABLE_CONTROL_ACTION (vx.WHEEL_BLOCK_WPN) while the wheel is open.
     if locked then
         local ped = player_ped()
         if ped and vx.wpn_lock_ped ~= ped then
-            if vx.wpn_lock_ped and exists(vx.wpn_lock_ped) then
-                call("WEAPON::_ENABLE_WEAPON_SELECTION_FOR_PED", "h,b->", vx.wpn_lock_ped, false)
-            end
-            call("WEAPON::_DISABLE_WEAPON_SELECTION_FOR_PED", "h,b,i32->", ped, false, 0)
             vx.wpn_lock_ped = ped
+            vise.log("[VI Emotes] wpn select lock on (controls only)")
         end
     elseif vx.wpn_lock_ped then
-        local h = vx.wpn_lock_ped
         vx.wpn_lock_ped = nil
-        if exists(h) then
-            call("WEAPON::_ENABLE_WEAPON_SELECTION_FOR_PED", "h,b->", h, false)
-        end
+        vise.log("[VI Emotes] wpn select lock off")
     end
 end
 
@@ -4656,6 +4671,7 @@ vx.m_rmb = false
 vx.m_active = false
 vx.wheel_src = "kb"
 vx.wheel_toggle = false
+local walk_asked = false    -- a walk job is queued or done (the worker owns `walking`)
 
 local function open_wheel(open: boolean)
     if ui.wheel_open == open then
@@ -4693,9 +4709,17 @@ local function open_wheel(open: boolean)
         ui_sound("close")
         vise.log(TAG .. `wheel close (slot={tostring(ui.slot)}, hold_t={string.format("%.2f", hold_t)}, cancel={tostring(wheel_cancelled)})`)
         block_grace_t = 0.35
-        vx.wheel_release_wait = true
-        block_wheel_controls()
-        pcall(vise.events.emit, "vi_emotes:pose", { cmd = "wheel", open = "0", hold = "1" })
+        if vx.wheel_src == "pad" then
+            vx.wheel_release_wait = true
+            vx.wheel_release_t = 1.0
+            block_wheel_controls()
+            pcall(vise.events.emit, "vi_emotes:pose", { cmd = "wheel", open = "0", hold = "1" })
+        else
+            vx.wheel_release_wait = false
+            vx.wheel_release_t = 0
+            block_wheel_controls()
+            pcall(vise.events.emit, "vi_emotes:pose", { cmd = "wheel", open = "0", hold = "0" })
+        end
     end
     if settings.slow_wheel then
         enqueue({ kind = "time", scale = if open then 0.3 else 1.0 })
@@ -4838,12 +4862,12 @@ end
 
 local move_t = 0.0
 local still_t = 0.0
-local walk_asked = false    -- a walk job is queued or done (the worker owns `walking`)
 
-local function ask_stop(step: number)
+local function ask_stop(step: number, why: string?)
     move_t += step
     if move_t > 0.12 then
         move_t = 0
+        vise.log(TAG .. "stop player: " .. (why or "move"))
         enqueue({ kind = "stop", everyone = false })
     end
 end
@@ -4938,6 +4962,17 @@ vise.on_tick(function(dt: number)
     end
     local wheel_blocked_ctx = block_reason ~= nil
 
+    -- keep-alive for the plugin's 2 s open-wheel watchdog (1.0.64): if this script dies with the
+    -- wheel open, the input gate lets every other mod menu go by itself
+    if ui.wheel_open then
+        vx.wheel_ka_t = (vx.wheel_ka_t or 0) + step
+        if vx.wheel_ka_t >= 0.5 then
+            vx.wheel_ka_t = 0
+            pcall(vise.events.emit, "vi_emotes:pose", { cmd = "wheel_ka" })
+        end
+    else
+        vx.wheel_ka_t = 0
+    end
     if block_grace_t > 0 or vx.wheel_release_wait then
         if wheel_blocked_ctx then
             block_grace_t = 0
@@ -4950,14 +4985,18 @@ vise.on_tick(function(dt: number)
             if block_grace_t > 0 then
                 block_grace_t = math.max(0, block_grace_t - step)
             end
+            if vx.wheel_release_wait and (vx.wheel_release_t or 0) > 0 then
+                vx.wheel_release_t = (vx.wheel_release_t or 0) - step
+            end
             if not ui.wheel_open then
                 block_wheel_controls()
                 local any_held = pad_down("LB") or pad_down("RB") or pad_down("LT") or pad_down("RT")
                     or pad_down("B") or pad_down("X") or pad_down("Y")
                     or pad_down(settings.pad_button)
                     or (settings.pad_mod ~= "" and pad_down(settings.pad_mod))
-                if vx.wheel_release_wait and block_grace_t <= 0 and not any_held then
+                if vx.wheel_release_wait and ((block_grace_t <= 0 and not any_held) or (vx.wheel_release_t or 0) <= 0) then
                     vx.wheel_release_wait = false
+                    vx.wheel_release_t = 0
                     pcall(vise.events.emit, "vi_emotes:pose", { cmd = "wheel_lock", hold = "0" })
                     vx.set_weapon_wheel_lock(false)
                 end
@@ -5644,12 +5683,25 @@ vise.on_tick(function(dt: number)
         check_t = 0
         if current and ped then
             if current_posed then
-                set_player_anim_lock(ped, true)
+                set_player_anim_lock(ped, true, false)
+                if vx.wpn then vx.wpn.tick(ped) end
             end
             local hp = health(ped)
             local hurt = hp ~= nil and start_health ~= nil and hp < (start_health :: number)
             if not can_emote(ped) or busy(ped) or hurt then
                 -- got hit, fell, entered a car, started a fight...
+                local why = if hurt then "hurt" elseif not can_emote(ped) then "can_emote" else "busy"
+                for _, ck in ipairs({
+                    { "dead", "ENTITY::IS_ENTITY_DEAD" }, { "ragdoll", "PED::IS_PED_RAGDOLL" },
+                    { "fall", "PED::IS_PED_FALLING" }, { "swim", "PED::IS_PED_SWIMMING" },
+                    { "air", "ENTITY::IS_ENTITY_IN_AIR" }, { "climb", "PED::IS_PED_CLIMBING" },
+                    { "ladder", "PED::_IS_PED_CLIMBING_LADDER" }, { "melee", "PED::IS_PED_IN_MELEE_COMBAT" },
+                    { "shoot", "PED::IS_PED_SHOOTING" }, { "jump", "PED::IS_PED_JUMPING" },
+                }) do
+                    if flag(ck[2], ped) then why = ck[1] break end
+                end
+                if in_vehicle(ped) then why = "vehicle" end
+                vise.log(TAG .. `auto-stop {current.id}: {why}`)
                 do_stop(false)
             end
         end
@@ -6334,6 +6386,7 @@ vise.on_unload(function(reason: string)
     if vx.set_weapon_wheel_lock then
         vx.set_weapon_wheel_lock(false)
     end
+    if vx.wpn then vx.wpn.restore(nil) end
     local ped = vx.current_ped or player_ped()
     vx.current_ped = nil
     vx.hand_ik_clear(ped)
