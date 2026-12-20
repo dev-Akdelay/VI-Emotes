@@ -36,8 +36,8 @@ Pose plugin: **`vi-emotes-pose.asi` 1.0.64** (was 1.0.59 in v2.0).
 
 ### Install
 
-- **Already on v2.0:** download **`VI-Emotes-v2.0.1-hotfix.zip`** and extract it directly into your VISE root folder (VODKA root, or `bin/` on `larp-more-better`), overwriting existing files.
-- **Fresh install:** extract **[`VI-Emotes-v2.0.zip`](https://github.com/skicarver522/VI-Emotes/releases/tag/v2.0)** first, then extract **`VI-Emotes-v2.0.1-hotfix.zip`** over it.
+- **Fresh install:** download **`VI-Emotes-v2.0.1.zip`** (full package with `vi-emotes-pose.asi 1.0.64`, scripts, all 157 emotes, `.vian` clips, audio, icons, and wheel fonts) and extract it directly into your VISE root folder (VODKA root, or `bin/` on `larp-more-better`).
+- **Already on v2.0:** download **`VI-Emotes-v2.0.1-hotfix.zip`** (lightweight hotfix) and extract & overwrite.
 
 Files in **`VI-Emotes-v2.0.1-hotfix.zip`**:
 ```text

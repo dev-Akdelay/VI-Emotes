@@ -52,8 +52,8 @@ Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1
 ### Step 2: Install VI Emotes
 
 1. Download from the [Releases](https://github.com/skicarver522/VI-Emotes/releases) page:
-   - **Fresh install:** download **`VI-Emotes-v2.0.zip`** (full package with all 157 emotes, `.vian` clips, audio, icons, and wheel fonts), then extract **`VI-Emotes-v2.0.1-hotfix.zip`** on top of it.
-   - **Already on v2.0:** download **`VI-Emotes-v2.0.1-hotfix.zip`** and extract & overwrite.
+   - **Fresh install:** **`VI-Emotes-v2.0.1.zip`** (full package with `vi-emotes-pose.asi 1.0.64`, scripts, all 157 emotes, `.vian` clips, audio, icons, and wheel fonts).
+   - **Already on v2.0:** **`VI-Emotes-v2.0.1-hotfix.zip`** (lightweight hotfix with `vi-emotes-pose.asi 1.0.64`, `scripts/vi_emotes.luau`, and `scripts/lib/vi_emotes_wpn.luau` — just extract & overwrite).
 2. Extract the archive directly into your **VISE root folder** (VODKA root, or `bin/` on `larp-more-better`) so the files land in:
    ```
    plugins/vi-emotes-pose.asi
