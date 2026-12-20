@@ -5,6 +5,23 @@ This list covers everything since **v1.2.1** (it includes the unreleased v1.2.2)
 
 Pose plugin: **`vi-emotes-pose.asi` 1.0.59** (was 1.0.23 in v1.2.1).
 
+> **Important:** Requires the **latest version of [VISE](https://github.com/letilav0/VISE/releases/latest)** (tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha**).
+
+### Keybind Changes (Stock Defaults vs v1.2.1)
+
+| Action | v1.2.1 | v2.0 (new default) |
+|---|---|---|
+| **Open wheel (Controller)** | Hold **`D-Pad Left`** | Hold **`D-Pad Left` + `R3`** *(2-key conflict-free combo; once open, hold either key to keep it open — old stock `D-Pad Left` configs auto-migrate)* |
+| **Open wheel (KB/Mouse)** | Hold **`B`** | Hold **`B`** *(unchanged; optional 2-key combo now supported in the VISE menu)* |
+| **Mouse slot selection** | Hold **`Alt`** (or `vise-mnk` look) | **Just move the mouse** while holding the wheel key *(no `Alt` needed; camera locked while open)* |
+| **Conga Line (KB/Mouse)** | — | **`C`** *(new; single key or combo, works outside the wheel by default)* |
+| **Conga Line (Controller)** | — | **`R3` + `D-Pad Up`** *(new; combo, works outside the wheel by default)* |
+| **Party Mode outside the wheel** | **`Y`** (KB/Mouse, always on) | **OFF by default** *(enable `Quick Party Mode (Y)` in the VISE menu to use `Y` / `Triangle` outside the wheel; inside the wheel **`Y` / `Triangle`** is unchanged)* |
+| **Phone during emotes** | Allowed | **Blocked** while actively performing an emote *(free again once you stop dancing, even during Party Mode)* |
+| **Page / Cancel / Reset** | `L1`/`R1` (`LB`/`RB`) / `Circle` / `R` or `Square` | Unchanged *(now `L1`/`R1` also work on first wheel open and no longer trigger the weapon wheel)* |
+
+All bindings can be customized (single key or 2-key combo) in **`Insert` → `Extensions & Custom Menus` → `VI Emotes`**.
+
 ---
 
 ### New Emotes (28)
