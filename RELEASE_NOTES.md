@@ -1,11 +1,12 @@
 ## VI Emotes v2.0 (Big Patch)
 
+> [!IMPORTANT]
+> # IF YOU HAVE ANY ISSUES, UPDATE [VISE](https://github.com/letilav0/VISE/releases/latest) TO THE LATEST VERSION!
+
 The biggest update since release: **28 new emotes (157 in total, 20 wheel pages)**, real **group emotes** with other people, a **Conga Line** mode, rebuilt animations with feet that stay on the ground, a reworked wheel and controls, and a long list of Party Mode fixes.
 This list covers everything since **v1.2.1** (it includes the unreleased v1.2.2).
 
 Pose plugin: **`vi-emotes-pose.asi` 1.0.59** (was 1.0.23 in v1.2.1).
-
-> **Important:** Requires the **latest version of [VISE](https://github.com/letilav0/VISE/releases/latest)** (tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha**).
 
 ### Keybind Changes (Stock Defaults vs v1.2.1)
 

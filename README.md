@@ -1,5 +1,8 @@
 # VI Emotes
 
+> [!IMPORTANT]
+> # IF YOU HAVE ANY ISSUES, UPDATE [VISE](https://github.com/letilav0/VISE/releases/latest) TO THE LATEST VERSION!
+
 Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1.0.2.1)** running on **VODKA** or **larp-more-better** with the **[latest version of VISE](https://github.com/letilav0/VISE/releases/latest)** (required — tested on **VISE 0.9.1**, also with the bundled **Kerosene 0.14.0-alpha**).
 
 > Documentazione in italiano disponibile in [`scripts/vi_emotes/LEGGIMI.txt`](scripts/vi_emotes/LEGGIMI.txt).
