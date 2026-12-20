@@ -1,6 +1,6 @@
 # VI Emotes
 
-Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1.0.2.1)** running on **VODKA** or **larp-more-better** with **[VISE 0.9.x](https://github.com/letilav0/VISE)** (tested on **VISE 0.9.1**, also with the bundled **Kerosene 0.14.0-alpha**).
+Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1.0.2.1)** running on **VODKA** or **larp-more-better** with the **[latest version of VISE](https://github.com/letilav0/VISE/releases/latest)** (required — tested on **VISE 0.9.1**, also with the bundled **Kerosene 0.14.0-alpha**).
 
 > Documentazione in italiano disponibile in [`scripts/vi_emotes/LEGGIMI.txt`](scripts/vi_emotes/LEGGIMI.txt).
 
@@ -34,9 +34,9 @@ Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1
 
 ## Installation
 
-### Step 1: Install VISE 0.9.x (Required)
+### Step 1: Install the Latest Version of VISE (Required)
 
-> **Important:** `vi-emotes-pose.asi` requires **VISE 0.9.x** (tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha**). Older VISE builds will reject the plugin or fail to load wheel fonts properly.
+> **Important:** You **must** have the **latest version of [VISE](https://github.com/letilav0/VISE/releases/latest)** installed (tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha**). Older VISE builds will reject the plugin or fail to load wheel fonts properly.
 
 1. Close the game and download the latest **`VISE-Runner-Bundle-*-windows-x64.zip`** from **[letilav0/VISE Releases](https://github.com/letilav0/VISE/releases/latest)**.
 2. Extract the VISE zip to a temporary folder (do **not** extract it directly on top of your runner yet).
@@ -148,7 +148,7 @@ poseplug\build\test_v4.exe path\to\v4_clip.vian
 ## Requirements & Compatibility
 
 - **GTA VI Xbox Series X build `1.0.2.1`** running on **VODKA** or **larp-more-better**
-- **VISE 0.9.x** (tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha**; all native RVAs are signature-verified at startup before hooking)
+- **Latest version of [VISE](https://github.com/letilav0/VISE/releases/latest)** (**required** — tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha**; all native RVAs are signature-verified at startup before hooking)
 
 ## Credits
 

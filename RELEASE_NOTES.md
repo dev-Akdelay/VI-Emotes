@@ -80,7 +80,7 @@ Pose plugin: **`vi-emotes-pose.asi` 1.0.59** (was 1.0.23 in v1.2.1).
 ### Requirements
 
 - GTA VI Xbox Series X build **1.0.2.1** on **VODKA** or **larp-more-better**.
-- **VISE 0.9.x**: tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha** (`Insert` = VISE menu, `F4` = Kerosene).
+- **Latest version of VISE** (required — download from [letilav0/VISE Releases](https://github.com/letilav0/VISE/releases/latest); tested on **VISE 0.9.1**, optionally with the bundled **Kerosene 0.14.0-alpha**, `Insert` = VISE menu, `F4` = Kerosene).
 
 After installing, `vise.log` should show `[VI Emotes] body animations: vi-emotes-pose 1.0.59`.
 
