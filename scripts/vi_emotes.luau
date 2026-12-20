@@ -39,7 +39,7 @@ local UI_DIR = "vi_emotes/ui/"
 local RDR_DIR = "vi_emotes/rdr/"
 local FN_DIR = "vi_emotes/fortnite/"
 local MUSIC_DIR = "vi_emotes/music/"
-local SETTINGS_VERSION = 14
+local SETTINGS_VERSION = 15
 local MUSIC_GAIN = 0.55       -- overall music level (the menu volume multiplies this)
 local WALK_SPEED = 1.4        -- metres a second of GTA's walk (move rate 1)
 local DEFAULT_DANCE = 0xAF92DD46 -- stand_dance_techno_high: stand-in when there is no body animation
@@ -59,6 +59,12 @@ local DEFAULTS = {
     pad_page_mode = "BUMPERS", -- "BUMPERS" (L1/R1, default) or "TRIGGERS" (L2/R2)
     use_pose = true,         -- the RDR2 body animations (vi-emotes-pose plugin)
     party_auto = false,      -- people nearby join in by themselves when you dance
+    conga_key = "C",         -- Conga Line in the wheel (KB/Mouse)
+    conga_pad = "DPAD_UP",   -- Conga Line in the wheel (pad)
+    conga_key_mod = "",      -- optional 1st key of a Conga Line combo (KB/Mouse)
+    conga_pad_mod = "RS",    -- 1st button of the Conga Line combo (pad): RS/R3 + D-Pad Up
+    conga_anywhere = true,   -- the Conga Line key / combo also works with the wheel closed
+    quick_party = false,     -- Y (pad) / the Party key (KB/Mouse) toggles Party Mode during an emote without the wheel (off by default)
     sync_radius = 500,       -- metres (full streaming radius)
     sync_max = 500,          -- people at most (full rendered crowd)
     cancel_on_move = true,
@@ -132,7 +138,12 @@ local function load_settings()
             settings.pad_mod = DEFAULTS.pad_mod
             settings.pad_button = DEFAULTS.pad_button
         end
+        if version < 15 and settings.conga_pad == "DPAD_UP" and (settings.conga_pad_mod or "") == "" then
+            -- version 15: the stock Conga Line pad combo is RS/R3 + D-Pad Up (a custom binding is kept)
+            settings.conga_pad_mod = DEFAULTS.conga_pad_mod
+        end
     end
+    settings.slow_wheel = false -- no longer in the menu (VISE's 1024-value menu cap), so never left on
     if settings.pad_page_mode ~= "TRIGGERS" and settings.pad_page_mode ~= "BUMPERS" then
         settings.pad_page_mode = "BUMPERS"
     end
@@ -1618,6 +1629,7 @@ end
 -- ---------------------------------------------------------------------------
 
 vx.GROUP_RADIUS = 3.0
+vx.CONGA_RADIUS = 4.5 -- Conga Line: people you walk past a bit farther away join too
 vx.partners = {}       -- [handle] = { role, frozen, freeze_at, hp }
 vx.partner_list = {}
 vx.partner_emote = nil
@@ -1725,6 +1737,9 @@ function vx.group_release()
     vx.partners = {}
     vx.partner_emote = nil
     vx.group_fr = nil
+    vx.group_moving = false
+    vx.group_settle_until = 0
+    vx.trail = nil
     vx.group_player_clip = nil
     vx.group_jl_dir = nil
     table.clear(vx.touch_learn)
@@ -1754,7 +1769,8 @@ end
 function vx.group_candidates(ped: string, px: number, py: number, pz: number)
     local out = {}
     local seen: { [string]: boolean } = {}
-    local r2 = vx.GROUP_RADIUS * vx.GROUP_RADIUS
+    local rad = if vx.conga_emote then vx.CONGA_RADIUS else vx.GROUP_RADIUS
+    local r2 = rad * rad
     local function consider(h: string)
         if seen[h] or h == ped then
             return
@@ -1776,6 +1792,16 @@ function vx.group_candidates(ped: string, px: number, py: number, pz: number)
     end
     for _, h in ipairs(nearby_peds(ped)) do
         consider(h)
+    end
+    if vx.conga_emote or #vx.partner_list >= 6 then
+        -- the game's nearby list holds only the ~16 closest peds: with a long line they are all partners
+        -- and nobody new was ever found (the Conga Line stopped growing at 16). The plugin's scan is
+        -- sorted by distance: its first 64 are enough
+        vx.scan_clock = sync_clock
+        local w = all_world_peds(ped, px, py, pz)
+        for i = 1, math.min(#w, 64) do
+            consider(w[i])
+        end
     end
     for _, h in ipairs(guest_list) do
         consider(h)
@@ -1860,43 +1886,59 @@ function vx.group_frame(ped: string)
 end
 
 -- Fixed millimeter-calibrated partner offsets (right, fwd in leader frame, metres) for the two
--- fixed story protagonists: Jason (skel 867, size 1.04, leg 0.87m) <-> Lucia (skel 928, size 0.91, leg 0.83m).
+-- fixed story protagonists: Jason (size 0.91, leg 0.83m) <-> Lucia (size 1.04, leg 0.87m), whatever their outfit's
+-- bone count. Until 20/12 the two names were the wrong way round here (the spots were always right for the pair
+-- they were measured on: only the labels were swapped).
 -- Key format: "<emote>:<role>:J2L" (Jason leader, Lucia partner) or "<emote>:<role>:L2J" (Lucia leader, Jason partner).
 -- Derived directly from live vise.log probe measurements with err = 0.0mm; all other NPC pairs stay dynamic.
 vx.JL_FIXED = {
-    -- Bear Hug (identical spot for J2L & L2J: Jason always plays bearhug_j, Lucia always plays bearhug_l -> exact 180-deg mirror)
-    ["bearhug:1:J2L"]    = { x =  0.040, y = 1.120 },
+    -- Bear Hug (identical spot both ways: bearhug_j / bearhug_l are exact 180-deg mirrors; Lucia plays bearhug_j)
     ["bearhug:1:L2J"]    = { x =  0.040, y = 1.120 },
+    ["bearhug:1:J2L"]    = { x =  0.040, y = 1.120 },
     -- High Five (right hand slap)
-    ["highfive:1:J2L"]   = { x =  0.80, y = 1.08 },
-    ["highfive:1:L2J"]   = { x =  0.77, y = 1.03 },
+    ["highfive:1:L2J"]   = { x =  0.80, y = 1.08 },
+    ["highfive:1:J2L"]   = { x =  0.77, y = 1.03 },
     -- Fusion! Hah!! (both top & bottom index fingers)
-    ["fusionhah:1:J2L"]  = { x = -1.42, y = 0.08 },
-    ["fusionhah:1:L2J"]  = { x = -1.39, y = 0.02 },
+    ["fusionhah:1:L2J"]  = { x = -1.42, y = 0.08 },
+    ["fusionhah:1:J2L"]  = { x = -1.39, y = 0.02 },
     -- Shake & Split (right hand handshake)
-    ["shakesplit:1:J2L"] = { x = -0.08, y = 1.21 },
-    ["shakesplit:1:L2J"] = { x = -0.09, y = 1.10 },
+    ["shakesplit:1:L2J"] = { x = -0.08, y = 1.21 },
+    ["shakesplit:1:J2L"] = { x = -0.09, y = 1.10 },
     -- Feel It (both hands clasped)
-    ["feelit:1:J2L"]     = { x =  0.03, y = 1.23 },
-    ["feelit:1:L2J"]     = { x =  0.00, y = 1.18 },
+    ["feelit:1:L2J"]     = { x =  0.03, y = 1.23 },
+    ["feelit:1:J2L"]     = { x =  0.00, y = 1.18 },
     -- Side-by-side / facing non-touch group emotes
-    ["lastforever:1:J2L"]  = { x =  1.47, y = 0.00 },
     ["lastforever:1:L2J"]  = { x =  1.47, y = 0.00 },
-    ["nevercantell:1:J2L"] = { x =  0.00, y = 1.13 },
+    ["lastforever:1:J2L"]  = { x =  1.47, y = 0.00 },
     ["nevercantell:1:L2J"] = { x =  0.00, y = 1.13 },
+    ["nevercantell:1:J2L"] = { x =  0.00, y = 1.13 },
+    -- Fortnite-direct group emotes: from the "dyn spot" the Jason/Lucia probes logged on 20/12 (both ways, mean of
+    -- the plays; Jason-leads Fist Bump / Boop! / Bazooka re-measured with the dense 0.08 s contact sampling and
+    -- Boop!'s nose target). Bazooka keeps 0.80 m on purpose (the handshake alone asks 0.65-0.67 m and the bodies go through
+    -- each other): the arms reach the rest.
+    ["fistbump:1:L2J"]   = { x =  0.026, y = 1.433 },
+    ["fistbump:1:J2L"]   = { x =  0.018, y = 1.359 },
+    ["boop:1:L2J"]       = { x =  0.036, y = 1.013 },
+    ["boop:1:J2L"]       = { x = -0.028, y = 0.975 },
+    ["illegal:1:L2J"]    = { x =  0.019, y = 1.390 },
+    ["illegal:1:J2L"]    = { x = -0.009, y = 1.397 },
+    ["bazooka:1:L2J"]    = { x = -0.80, y = -0.003 },
+    ["bazooka:1:J2L"]    = { x = -0.80, y = -0.080 },
+    ["businessupfront:1:L2J"] = { x = -0.010, y = 1.430 },
+    ["businessupfront:1:J2L"] = { x = -0.052, y = 1.419 },
 }
 
 vx.PROTAG_MODELS = {
-    ["0XC2EF4E3028B7EF11"] = true, -- vise-validate: model-hash (player_zero / Jason)
-    ["0X0D55AC9A19F4487A"] = true, -- vise-validate: model-hash (player_one / Lucia)
+    ["0XC2EF4E3028B7EF11"] = true, -- vise-validate: model-hash (a protagonist; which one is not verified)
+    ["0X0D55AC9A19F4487A"] = true, -- vise-validate: model-hash (the other protagonist)
 }
 
 function vx.jl_dir_from_size(s_a: number, s_b: number): string?
-    -- Fast frame-0 match: Jason = 1.04, Lucia = 0.91
+    -- Fast frame-0 match: Lucia measures 1.04, Jason 0.91 (leg bones; checked in game 20/12: the 0.91 player was Jason)
     if s_a >= 1.01 and s_a <= 1.07 and s_b >= 0.88 and s_b <= 0.94 then
-        return "J2L"
-    elseif s_b >= 1.01 and s_b <= 1.07 and s_a >= 0.88 and s_a <= 0.94 then
         return "L2J"
+    elseif s_b >= 1.01 and s_b <= 1.07 and s_a >= 0.88 and s_a <= 0.94 then
+        return "J2L"
     end
     return nil
 end
@@ -1913,9 +1955,9 @@ function vx.jl_dir_from_peds(ped_a: string?, ped_b: string?, s_a: number?, s_b: 
                 local sa_v = s_a or vx.ped_size(ped_a)
                 local sb_v = s_b or vx.ped_size(ped_b)
                 if math.abs(sa_v - sb_v) > 0.04 then
-                    return if sa_v > sb_v then "J2L" else "L2J"
+                    return if sa_v > sb_v then "L2J" else "J2L" -- the longer legs are Lucia's
                 end
-                return if ua == "0XC2EF4E3028B7EF11" then "J2L" else "L2J" -- vise-validate: model-hash
+                return if ua == "0XC2EF4E3028B7EF11" then "L2J" else "J2L" -- vise-validate: model-hash
             end
             if not (skel_a and skel_b and skel_a >= 700 and skel_b >= 700) then
                 return nil
@@ -1935,8 +1977,8 @@ function vx.jl_dir_from_peds(ped_a: string?, ped_b: string?, s_a: number?, s_b: 
     return nil
 end
 
--- Picks the player's actual clip for character-keyed Jason <-> Lucia group emotes (e.g. Bear Hug:
--- Jason always plays bearhug_j, Lucia always plays bearhug_l so L2J is an exact 180-deg mirror of J2L).
+-- Picks the player's actual clip for character-keyed Jason <-> Lucia group emotes (e.g. Bear Hug: Lucia always
+-- plays bearhug_j, Jason bearhug_l, so the two directions are exact 180-deg mirrors).
 function vx.pick_group_player_clip(ped: string, emote): string
     vx.group_player_clip = nil
     vx.group_jl_dir = nil
@@ -1964,7 +2006,7 @@ function vx.pick_group_player_clip(ped: string, emote): string
 end
 
 -- puts person h on role i of the group emote, in time with the player's clip
-function vx.partner_add(emote, fr, i: number, h: string)
+function vx.partner_add(emote, fr, i: number, h: string, moving: boolean?)
     local role = emote.group[i]
     if guests[h] then
         -- a party guest standing next to you takes the role: it leaves the party
@@ -1982,6 +2024,11 @@ function vx.partner_add(emote, fr, i: number, h: string)
     local tx = fr.px + fr.rx * x + fr.fx * y
     local ty = fr.py + fr.ry * x + fr.fy * y
     local th = (fr.hd + fr.ys * math.rad(tonumber(role.yaw) or 0)) % (2 * math.pi)
+    if role.trail and vx.trail and vx.partner_emote == emote then
+        local qx, qy, qfx, qfy = vx.trail_point(fr.px, fr.py, math.max(0.3, -(tonumber(role.y) or 0) * vx.QUEUE_K))
+        tx, ty = qx, qy
+        th = (if fr.ys > 0 then math.atan2(-qfx, qfy) else math.atan2(qfx, qfy)) % (2 * math.pi)
+    end
     lock_guest_state(h, true, true, true)
     call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", h)
     if flag("ENTITY::IS_ENTITY_ATTACHED_TO_ANY_OBJECT", h) then
@@ -1992,7 +2039,24 @@ function vx.partner_add(emote, fr, i: number, h: string)
     end
     call("TASK::CLEAR_PED_SECONDARY_TASK", "h->", h)
     clear_tasks(h, true)
-    local ox, oy = coords(h)
+    local ox, oy, oz = coords(h)
+    -- its root height above the ground as the game's physics keeps it (moving group emotes put it back there
+    -- on every step); a seated or odd one is not trusted, yours stands in for it
+    local rh0, ankle0 = nil, nil
+    if ox and not is_in_scenario(h) then
+        local g0 = vx.ground_z(ox, oy :: number, oz :: number)
+        if g0 then
+            local v = (oz :: number) - g0
+            if v > 0.6 and v < 1.4 and (not vx.player_rh or math.abs(v - vx.player_rh) < 0.2) then
+                rh0 = v
+                -- its ankles above the ground standing on its own: where a planted foot belongs
+                local fz = vx.foot_min_z(h, nil)
+                if fz and fz - g0 > 0.03 and fz - g0 < 0.2 then
+                    ankle0 = fz - g0
+                end
+            end
+        end
+    end
     local yang = fr.ys * math.rad(tonumber(role.yaw) or 0)
     local yc, ys = math.cos(yang), math.sin(yang)
     local pfx = fr.fx * yc - fr.fy * ys
@@ -2010,7 +2074,9 @@ function vx.partner_add(emote, fr, i: number, h: string)
     local p = { role = i, frozen = false, freeze_at = sync_clock + 0.45, hp = health(h),
         tx = tx, ty = ty, tz = tz, tx_base = tx, ty_base = ty, heading = th, fx = pfx, fy = pfy,
         psize = psize, jl_locked = jl_spot ~= nil, dh_z = 0.0, ik = {}, probes = {}, probe_done = false, probe_tries = 0,
-        probe_gen = vx.probe_gen, fixes = 0, k = k, fix_key = fix_key, touch = role_touch }
+        probe_gen = vx.probe_gen, fixes = 0, k = k, fix_key = fix_key, touch = role_touch,
+        drop = pdrop, dz0 = tz - fr.pz, -- for moving group emotes: root height above the feet, height vs yours
+        min_dist = (tonumber(role.min_dist) or 0.0) * k, rh = rh0, ankle0 = ankle0, rh_adj = 0.0 }
     local placed = vx.partner_place(h, p)
     local psh_z = vx.shoulder_z(h)
     if fr.sh_z and psh_z then
@@ -2025,7 +2091,15 @@ function vx.partner_add(emote, fr, i: number, h: string)
         if placed then "" else " (TELEPORT FAILED)"))
     call("TASK::TASK_STAND_STILL", "h,i32->", h, -1)
     set_ik_enabled(h, false)
-    pose_play(h, partner_clip, { sync = "1", sync_clip = sync_clip, fixed_facing = "1" })
+    if moving then
+        -- you are walking: straight into the walk, carried by group_move_tick (never frozen meanwhile)
+        p.freeze_at = math.huge
+        p.mv_t = 0.0
+        call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", h, true)
+        pose_play(h, partner_clip .. "_move", { sync = "1", sync_clip = sync_clip .. "_move", fixed_facing = "1" })
+    else
+        pose_play(h, partner_clip, { sync = "1", sync_clip = sync_clip, fixed_facing = "1" })
+    end
     vx.partners[h] = p
     table.insert(vx.partner_list, h)
 end
@@ -2077,7 +2151,12 @@ function vx.group_fill(ped: string)
     if not emote or current ~= emote or not emote.loop or not vx.group_fr or sync_clock < (vx.group_fill_at or 0) then
         return
     end
-    vx.group_fill_at = sync_clock + 0.6
+    -- walking emotes (Toony Stride): people you walk past join the line while you walk, like in Fortnite
+    local moving_join = walking and emote.walk == true
+    if (vx.group_moving or walking) and not moving_join then
+        return
+    end
+    vx.group_fill_at = sync_clock + (if moving_join then 0.3 else 0.6)
     local roles = emote.group
     if #vx.partner_list >= #roles then
         return
@@ -2087,6 +2166,10 @@ function vx.group_fill(ped: string)
         used[vx.partners[h].role] = true
     end
     local fr = vx.group_fr
+    if moving_join then
+        -- spots behind where you are now (the line then settles onto your path)
+        fr = vx.group_frame(ped) or fr
+    end
     local added = 0
     for _, c in ipairs(vx.group_candidates(ped, fr.px, fr.py, fr.pz)) do
         if not vx.partners[c.h] then
@@ -2101,13 +2184,18 @@ function vx.group_fill(ped: string)
                 break
             end
             used[free] = true
-            vx.partner_add(emote, fr, free, c.h)
+            vx.partner_add(emote, fr, free, c.h, moving_join)
             added += 1
         end
     end
     if added > 0 then
         vx.prune_guest_list()
-        vise.log(TAG .. `group emote {emote.pose}: {added} more joined ({#vx.partner_list} of {#roles} roles)`)
+        if moving_join and not vx.group_moving then
+            -- you were walking alone: the group walks from now on
+            vx.group_moving = true
+            vx.trail = nil
+        end
+        vise.log(TAG .. `group emote {emote.pose}: {added} more joined ({#vx.partner_list} of {#roles} roles){if moving_join then " while walking" else ""}`)
     end
 end
 
@@ -2326,7 +2414,11 @@ function vx.probe_recompute_ik(ped: string, h: string, p, fr, just_placed: boole
             local gap_tbl = tc.gap
             local ez_val = tc.ez or 0.0
             local g_scale = if tc.exact_gap then 1.0 else p.k
-            if p.jl_dir == "J2L" and tc.gap_j2l then
+            if tc.nose and p.nose_gap then
+                gap_tbl = p.nose_gap
+                ez_val = p.nose_ez
+                g_scale = 1.0
+            elseif p.jl_dir == "J2L" and tc.gap_j2l then
                 gap_tbl = tc.gap_j2l
                 if tc.ez_j2l ~= nil then
                     ez_val = tc.ez_j2l
@@ -2453,6 +2545,37 @@ function vx.eval_probe_ik(st, ct: number): (number, number, number, number, numb
     return c.lax, c.lay, c.laz, c.pbx, c.pby, c.pbz
 end
 
+-- Boop!: where the partner's nose tip really is, from its own face. The Fortnite gap puts the fingertip at the
+-- height of the head bone, which on GTA faces is the mouth / chin (the GTA head bone sits at the top of the neck).
+-- With the eye bones (FB_L/R_Eye_000) the nose tip is 3 cm in front of the eyeballs' centre and 4 cm below it;
+-- without them, a typical GTA face: 10.5 cm in front of the head bone and 4 cm above it. Turned into the touch's
+-- gap (fingertip bone = SKEL_R_Finger13, the last joint, 2 cm short of the tip) in your frame, in real metres.
+function vx.nose_target(h: string, p, tc, pfx: number, pfy: number, prx: number, pry: number)
+    local nf, nr, nu, src = 0.105, 0.0, 0.04, "default face"
+    local hx, hy, hz = vx.bone_at(h, "SKEL_Head")
+    local lx, ly, lz = vx.bone_at(h, "FB_L_Eye_000")
+    local rx, ry, rz = vx.bone_at(h, "FB_R_Eye_000")
+    if hx and lx and rx then
+        local dx = (lx + rx) * 0.5 - hx
+        local dy = ((ly :: number) + (ry :: number)) * 0.5 - (hy :: number)
+        local dz = ((lz :: number) + (rz :: number)) * 0.5 - (hz :: number)
+        local f = dx * pfx + dy * pfy + 0.03
+        local r = dx * prx + dy * pry
+        local u = dz - 0.04
+        if f > 0.03 and f < 0.22 and math.abs(r) < 0.05 and u > -0.06 and u < 0.16 then
+            nf, nr, nu, src = f, r, u, "eyes"
+        else
+            src = string.format("eyes odd (%.3f, %.3f, %.3f), default face", f, r, u)
+        end
+    end
+    -- partner faces you: its forward is your backward, its right your left
+    local t = tc.t_probe or tc.t0 or 0.0
+    p.nose_gap = { { t, -nf - 0.02, -nr } }
+    p.nose_ez = nu
+    vise.log(TAG .. string.format("group nose %s: tip %.3f fwd / %+.3f right / %+.3f up of the head bone (%s)",
+        tostring(p.fix_key), nf, nr, nu, src))
+end
+
 -- Runs on frame 1 (~33 ms after start, during blend-in): asks vi-emotes-pose.asi for exact multi-keyframe
 -- offline FK timelines + arm reach shells on both real GTA VI skeletons, places the partner ONCE at the
 -- exact millimeter, and builds smooth reach-aware open-loop 3D arm IK curves.
@@ -2471,46 +2594,63 @@ function vx.probe_partner(ped: string, h: string, p, fr)
             local t0 = tc.t0 or (tc.t_probe or 0.0)
             local t1 = tc.t1 or t0
             local span = math.max(0.0, t1 - t0)
-            local n_pts = if span <= 0.25 then 1 else math.clamp(math.ceil(span / 0.35) + 1, 2, 8)
+            -- a sample every 0.08 s of the contact (a handshake goes up and down: 3 samples cut through it). The
+            -- plugin answers at most 8 per request, so long contacts are asked in pieces on the same spacing.
+            local n_pts = if span <= 0.05 then 1 else math.clamp(math.ceil(span / 0.08) + 1, 2, 64)
             local t_p = tc.t_probe or ((t0 + t1) * 0.5)
-            local req = `{p.fix_key}:{ti}:{p.probe_gen}`
-            vx.probe_results[req] = nil
-            local payload = {
-                cmd = "probe_contact",
-                req = req,
-                ped_a = hex_handle(ped),
-                ped_b = hex_handle(h),
-                bone_a = tc.a,
-                bone_b = tc.b,
-                t = string.format("%.3f", t_p),
-            }
-            if n_pts > 1 then
-                payload.t0 = string.format("%.3f", t0)
-                payload.t1 = string.format("%.3f", t1)
-                payload.n = tostring(n_pts)
-            end
-            pcall(vise.events.emit, "vi_emotes:pose", payload)
-            local res = vx.probe_results[req]
-            vx.probe_results[req] = nil
-            if res and res.ready == "1" then
-                local pts = vx.parse_probe_pts(res.pts)
-                if #pts == 0 then
-                    local ax, ay, az = tonumber(res.ax), tonumber(res.ay), tonumber(res.az)
-                    local bx, by, bz = tonumber(res.bx), tonumber(res.by), tonumber(res.bz)
+            local pts = {}
+            local res = nil
+            local ok_all = true
+            local j0 = 0
+            while j0 < n_pts do
+                local j1 = math.min(n_pts - 1, j0 + 7)
+                local req = `{p.fix_key}:{ti}:{p.probe_gen}:{j0}`
+                vx.probe_results[req] = nil
+                local ta = if n_pts > 1 then t0 + span * j0 / (n_pts - 1) else t_p
+                local tb = if n_pts > 1 then t0 + span * j1 / (n_pts - 1) else t_p
+                local payload = {
+                    cmd = "probe_contact",
+                    req = req,
+                    ped_a = hex_handle(ped),
+                    ped_b = hex_handle(h),
+                    bone_a = tc.a,
+                    bone_b = tc.b,
+                    t = string.format("%.3f", ta),
+                }
+                if j1 > j0 then
+                    payload.t0 = string.format("%.3f", ta)
+                    payload.t1 = string.format("%.3f", tb)
+                    payload.n = tostring(j1 - j0 + 1)
+                end
+                pcall(vise.events.emit, "vi_emotes:pose", payload)
+                local r = vx.probe_results[req]
+                vx.probe_results[req] = nil
+                if not r or r.ready ~= "1" then
+                    ok_all = false
+                    break
+                end
+                res = r
+                local part = vx.parse_probe_pts(r.pts)
+                if #part == 0 then
+                    local ax, ay, az = tonumber(r.ax), tonumber(r.ay), tonumber(r.az)
+                    local bx, by, bz = tonumber(r.bx), tonumber(r.by), tonumber(r.bz)
                     if ax and ay and az and bx and by and bz then
-                        pts = { { t = t_p, ax = ax, ay = ay, az = az, bx = bx, by = by, bz = bz,
-                                  sax = ax, say = ay, saz = az, sbx = bx, sby = by, sbz = bz } }
+                        part = { { t = ta, ax = ax, ay = ay, az = az, bx = bx, by = by, bz = bz,
+                                   sax = ax, say = ay, saz = az, sbx = bx, sby = by, sbz = bz,
+                                   wax = ax, way = ay, waz = az, wbx = bx, wby = by, wbz = bz } }
                     end
                 end
-                if #pts > 0 then
-                    local armin, armax = vx.parse_reach_pair(res.ra)
-                    local brmin, brmax = vx.parse_reach_pair(res.rb)
-                    p.skel_a = tonumber(res.sa) or 0
-                    p.skel_b = tonumber(res.sb) or 0
-                    p.probes[ti] = { pts = pts, t_mid = t_p, armin = armin, armax = armax, brmin = brmin, brmax = brmax }
-                else
-                    all_ok = false
+                for _, pt in ipairs(part) do
+                    table.insert(pts, pt)
                 end
+                j0 = j1 + 1
+            end
+            if ok_all and res and #pts > 0 then
+                local armin, armax = vx.parse_reach_pair(res.ra)
+                local brmin, brmax = vx.parse_reach_pair(res.rb)
+                p.skel_a = tonumber(res.sa) or 0
+                p.skel_b = tonumber(res.sb) or 0
+                p.probes[ti] = { pts = pts, t_mid = t_p, armin = armin, armax = armax, brmin = brmin, brmax = brmax }
             else
                 all_ok = false
             end
@@ -2527,6 +2667,11 @@ function vx.probe_partner(ped: string, h: string, p, fr)
     local lpy = (cur_py :: number?) or fr.py
     local lfx, lfy, lrx, lry = vx.ped_basis(ped, fr.fx, fr.fy)
     local pfx, pfy, prx, pry = vx.ped_basis(h, p.fx or fr.fx, p.fy or fr.fy)
+    for _, tc in ipairs(p.touch) do
+        if tc.nose and not p.nose_gap then
+            vx.nose_target(h, p, tc, pfx, pfy, prx, pry)
+        end
+    end
     local shift_f, shift_r = 0.0, 0.0
     local primary_t: number? = nil
     local sum_x, sum_y, cnt_p = 0.0, 0.0, 0
@@ -2535,7 +2680,7 @@ function vx.probe_partner(ped: string, h: string, p, fr)
         local pr = p.probes[ti]
         if pr and pr.pts then
             total_pts += #pr.pts
-            if not tc.height_only and not tc.one_sided then
+            if not tc.height_only and (not tc.one_sided or tc.place) then
                 if primary_t == nil then
                     primary_t = pr.t_mid
                 end
@@ -2545,9 +2690,11 @@ function vx.probe_partner(ped: string, h: string, p, fr)
                         local la_wy = lry * pt.ax + lfy * pt.ay
                         local pb_wx = prx * pt.bx + pfx * pt.by
                         local pb_wy = pry * pt.bx + pfy * pt.by
-                        local ef, er = vx.touch_gap(tc.gap, pt.t)
-                        local gw_x = (lfx * (ef or 0.0) + lrx * (er or 0.0)) * p.k
-                        local gw_y = (lfy * (ef or 0.0) + lry * (er or 0.0)) * p.k
+                        local use_nose = tc.nose and p.nose_gap
+                        local ef, er = vx.touch_gap(if use_nose then p.nose_gap else tc.gap, pt.t)
+                        local gs = if use_nose then 1.0 else p.k
+                        local gw_x = (lfx * (ef or 0.0) + lrx * (er or 0.0)) * gs
+                        local gw_y = (lfy * (ef or 0.0) + lry * (er or 0.0)) * gs
                         sum_x += lpx + la_wx - pb_wx - gw_x
                         sum_y += lpy + la_wy - pb_wy - gw_y
                         cnt_p += 1
@@ -2557,6 +2704,13 @@ function vx.probe_partner(ped: string, h: string, p, fr)
         end
     end
     local did_place = false
+    -- the spot the contacts alone ask for (right, fwd of the leader): logged for calibrating JL_FIXED
+    local dyn_r, dyn_f = 0.0, 0.0
+    if cnt_p > 0 then
+        local ddx, ddy = sum_x / cnt_p - lpx, sum_y / cnt_p - lpy
+        dyn_r = ddx * lrx + ddy * lry
+        dyn_f = ddx * lfx + ddy * lfy
+    end
     -- Verify exact Jason <-> Lucia protagonist pair via entity model hash (outfit-invariant).
     -- When locked to a fixed J+L spot, keep (p.tx, p.ty) untouched (zero frame-1/2 teleport!) and
     -- only compute the exact multi-keyframe hand_ik curve for current ground slope / fixed Δz.
@@ -2587,6 +2741,16 @@ function vx.probe_partner(ped: string, h: string, p, fr)
             want_tx = p.tx_base + sdx / sm * 0.65
             want_ty = p.ty_base + sdy / sm * 0.65
         end
+        -- the role's min_dist: never closer to you than that (the arms reach the rest, hand IK)
+        local md = p.min_dist or 0.0
+        if md > 0 then
+            local mx, my = want_tx - lpx, want_ty - lpy
+            local ml = math.sqrt(mx * mx + my * my)
+            if ml < md and ml > 1e-3 then
+                want_tx = lpx + mx / ml * md
+                want_ty = lpy + my / ml * md
+            end
+        end
         shift_f = (want_tx - p.tx) * lfx + (want_ty - p.ty) * lfy
         shift_r = (want_tx - p.tx) * lrx + (want_ty - p.ty) * lry
         if math.abs(want_tx - p.tx) > 0.002 or math.abs(want_ty - p.ty) > 0.002 then
@@ -2599,7 +2763,7 @@ function vx.probe_partner(ped: string, h: string, p, fr)
     -- if a height delta leaves ANY contact unreachable inside both arms' spherical shells, pull the
     -- partner smoothly inward up to 0.18m until residual reaches 0.0mm.
     local max_redist, max_unreach = vx.probe_recompute_ik(ped, h, p, fr, did_place)
-    if not p.jl_locked and cnt_p > 0 and max_unreach > 0.002 then
+    if cnt_p > 0 and max_unreach > 0.002 then
         local closed = 0.0
         for _ = 1, 12 do
             if max_unreach <= 0.002 or closed >= 0.18 then
@@ -2607,10 +2771,11 @@ function vx.probe_partner(ped: string, h: string, p, fr)
             end
             local rx_v, ry_v = lpx - p.tx, lpy - p.ty
             local rl = math.sqrt(rx_v * rx_v + ry_v * ry_v)
-            if rl < 0.20 then
+            local floor_d = math.max(0.20, p.min_dist or 0.0)
+            if rl <= floor_d + 1e-3 then
                 break
             end
-            local step_in = math.min(0.02, max_unreach * 0.65, 0.18 - closed)
+            local step_in = math.min(0.02, max_unreach * 0.65, 0.18 - closed, rl - floor_d)
             p.tx += rx_v / rl * step_in
             p.ty += ry_v / rl * step_in
             closed += step_in
@@ -2628,9 +2793,10 @@ function vx.probe_partner(ped: string, h: string, p, fr)
     end
     local pair_tag = if jl_dir then `FIXED-{jl_dir}({p.skel_a}/{p.skel_b})` else `{p.skel_a or 0}/{p.skel_b or 0}`
     vise.log(TAG .. string.format(
-        "group probe %s [%s]: pre-placed (fwd %+.2fm, right %+.2fm), %d pts, dz %sm (redist %.2fm, err %.1fmm, tries=%d)",
+        "group probe %s [%s]: pre-placed (fwd %+.2fm, right %+.2fm), %d pts, dz %sm (redist %.2fm, err %.1fmm, tries=%d)%s",
         p.fix_key, pair_tag, shift_f, shift_r, total_pts,
-        table.concat(dz_parts, "/"), max_redist, max_unreach * 1000.0, p.probe_tries))
+        table.concat(dz_parts, "/"), max_redist, max_unreach * 1000.0, p.probe_tries,
+        if cnt_p > 0 then string.format(", dyn spot (%.3f, %.3f)", dyn_r, dyn_f) else ""))
 end
 
 function vx.touch_tick(ped: string, _step: number)
@@ -2792,18 +2958,37 @@ function vx.group_watch(ped: string?)
                     keep = false
                 else
                     local dx, dy, dz = gx - px, (gy :: number) - (py :: number), (gz :: number) - (pz :: number)
-                    keep = dx * dx + dy * dy + dz * dz <= 6.0 * 6.0
+                    -- queue roles (trail) stand their place in the line behind you
+                    local lim = 6.0
+                    local em = vx.partner_emote
+                    local role = if em then em.group[p.role] else nil
+                    if role and role.trail then
+                        lim = math.max(6.0, -(tonumber(role.y) or 0) * p.k + 4.0)
+                    end
+                    keep = dx * dx + dy * dy + dz * dz <= lim * lim
                 end
             end
             if not keep then
                 vx.group_drop(h)
+            elseif vx.group_moving then
+                -- walking with you: group_move_tick carries it, only the pose lock is kept here
+                if guest_broke_state(h, { posed = true } :: any) then
+                    enforce_guest_lock(h, { posed = true, frozen = true } :: any)
+                else
+                    set_ik_enabled(h, false)
+                end
             else
                 if not p.frozen and sync_clock >= p.freeze_at
                     and (not flag("ENTITY::IS_ENTITY_IN_AIR", h) or sync_clock >= p.freeze_at + 1.2)
                 then
-                    local _, _, settled_z = coords(h)
+                    local sx, sy, settled_z = coords(h)
                     if settled_z and math.abs((settled_z :: number) - p.tz) <= 0.55 then
                         p.tz = settled_z :: number
+                        -- the height physics settled it at above the ground: what a moving group emote keeps
+                        local g0 = vx.ground_z(sx :: number, sy :: number, settled_z :: number)
+                        if g0 and (settled_z :: number) - g0 > 0.6 and (settled_z :: number) - g0 < 1.4 then
+                            p.rh = (settled_z :: number) - g0
+                        end
                     end
                     level_upright(h)
                     call("ENTITY::SET_ENTITY_HEADING", "h,f32->", h, p.heading)
@@ -2832,6 +3017,21 @@ function vx.group_watch(ped: string?)
         end
     end
 end
+
+vx.WALK_BLEND = "0.6" -- s: the walk <-> stand switch of moving emotes (you and the partners)
+-- Moving group emotes (Toony Stride and its 50-person queue): lib/vi_emotes_queue.luau
+require("vi_emotes_queue")(vx, {
+    call = call, coords = coords, heading = heading, flag = flag, pose_play = pose_play, TAG = TAG,
+    current = function()
+        return current
+    end,
+    walking = function()
+        return walking
+    end,
+    clock = function()
+        return sync_clock
+    end,
+})
 
 -- Fast, non-yielding round-robin guest maintenance (stays well under VISE's 120k step budget
 -- without ever blocking music, player input, or recruitment):
@@ -3099,6 +3299,13 @@ local function recruit(ped: string)
     -- past VISE's 120k-safepoint budget, which stops the whole worker tick handler for good (NPCs
     -- left frozen half-recruited, upkeep gone, and Y / wheel jobs never processed again).
     local emote = sync_emote
+    if not emote.loop and emote.kind == "rdr" then
+        -- a one-shot emote about to end: nobody new joins only to freeze on its last frame
+        local len = if emote.intro_s > 0 then emote.intro_s else emote.loop_s
+        if sync_clock - (vx.sync_started or sync_clock) > len - 1.0 then
+            return
+        end
+    end
     vx.scan_clock = sync_clock
     local scanned = all_world_peds(ped, px, py :: number, pz :: number)
     local candidates: { { h: string, d2: number } } = {}
@@ -3117,7 +3324,7 @@ local function recruit(ped: string)
                 end
             end
         end
-        if i % 20 == 0 then
+        if i % 60 == 0 then
             yield_tick()
         end
     end
@@ -3130,7 +3337,7 @@ local function recruit(ped: string)
 
     local recruited_now = 0
     local checks = 0
-    local MAX_PER_PASS = 18
+    local MAX_PER_PASS = 48 -- was 18: ~2.5x faster to fill a big party (same work per frame, fewer rescans)
     local veh_skip_r2 = 0.0
     if in_vehicle(ped) then
         local okv, vh = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
@@ -3150,7 +3357,7 @@ local function recruit(ped: string)
             continue
         end
         checks += 1
-        if checks % 8 == 0 then
+        if checks % 12 == 0 then
             yield_tick()
             if sync_emote ~= emote then
                 return
@@ -3218,7 +3425,7 @@ local function recruit(ped: string)
             }
             table.insert(guest_list, h)
             recruited_now += 1
-            if recruited_now % 3 == 0 then
+            if recruited_now % 4 == 0 then
                 yield_tick()
             end
         else
@@ -3567,11 +3774,18 @@ local function do_sync()
         return
     end
     sync_on = true
-    -- you dance it too, from the start, so everyone is in time
-    do_play(emote, true)
-    if current ~= emote then
-        sync_on = false
-        return
+    if current == emote and current_posed then
+        -- already dancing it: you go on where you are and the NPCs join in time with you (their clips take
+        -- your clip's clock, sync="1"), instead of everyone starting over
+        sync_emote = emote
+        vx.sync_started = sync_clock - current_t
+    else
+        -- nothing playing (or a GTA fallback dance): you dance it too, from the start, so everyone is in time
+        do_play(emote, true)
+        if current ~= emote then
+            sync_on = false
+            return
+        end
     end
     sync_emote = emote
     recruit(ped)
@@ -3594,12 +3808,15 @@ local function do_walk(on: boolean)
         if not walk_mbr then
             prime_walk(ped, current.walk_speed)
         end
-        pose_play(ped, current.pose .. "_move", { keep_phase = "1" })
+        -- walk <-> stand: a long eased blend (plugin 1.0.56 "blend"), on the same beat (keep_phase)
+        pose_play(ped, current.pose .. "_move", { keep_phase = "1", blend = vx.WALK_BLEND })
+        vx.group_move_set(ped, true)
     else
         walking = false
         ui.walking = false
         call("PED::SET_PED_MOVE_RATE_OVERRIDE", "h,f32->", ped, 1.0)
-        pose_play(ped, current.pose, { loop = "1", keep_phase = "1" })
+        pose_play(ped, current.pose, { loop = "1", keep_phase = "1", blend = vx.WALK_BLEND })
+        vx.group_move_set(ped, false)
     end
 end
 
@@ -3841,8 +4058,36 @@ function vx.pad_combo_str(): string
     return p
 end
 
+-- which keys the key capture below writes: the wheel's, or the Conga Line's (same capture, combos included)
+vx.RBK_WHEEL = { k = "wheel_key", km = "wheel_key_mod", p = "pad_button", pm = "pad_mod", kname = "KB wheel", pname = "Pad wheel" }
+vx.RBK_CONGA = { k = "conga_key", km = "conga_key_mod", p = "conga_pad", pm = "conga_pad_mod", kname = "Conga Line", pname = "Conga Line (pad)" }
+vx.rbk = vx.RBK_WHEEL
+function vx.rb_kstr(t): string
+    t = t or vx.rbk
+    local m = settings[t.km]
+    return if type(m) == "string" and m ~= "" then `{m} + {settings[t.k]}` else settings[t.k]
+end
+function vx.rb_pstr(t): string
+    t = t or vx.rbk
+    local pb, m = settings[t.p], settings[t.pm]
+    local pl = PAD_BTN_LABELS[pb] or pb
+    return if type(m) == "string" and m ~= "" then `{PAD_BTN_LABELS[m] or m} + {pl}` else pl
+end
+function vx.conga_kb_label(): string
+    if rebind_mode == "kb" and vx.rbk == vx.RBK_CONGA then
+        return "Conga Line key (KB/Mouse): [PRESS KEY OR COMBO...]"
+    end
+    return `Conga Line key (KB/Mouse): {vx.rb_kstr(vx.RBK_CONGA)}`
+end
+function vx.conga_pad_label(): string
+    if rebind_mode == "pad" and vx.rbk == vx.RBK_CONGA then
+        return "Conga Line button (pad): [PRESS BUTTON OR COMBO...]"
+    end
+    return `Conga Line button (pad): {vx.rb_pstr(vx.RBK_CONGA)}`
+end
+
 local function kb_bind_label(): string
-    if rebind_mode == "kb" then
+    if rebind_mode == "kb" and vx.rbk == vx.RBK_WHEEL then
         return "KB wheel key: [PRESS KEY OR COMBO...]"
     end
     return `KB wheel key: {settings.wheel_key}  (active: {vx.kb_combo_str()})`
@@ -3857,7 +4102,7 @@ function vx.kb_mod_label(): string
 end
 
 local function pad_bind_label(): string
-    if rebind_mode == "pad" then
+    if rebind_mode == "pad" and vx.rbk == vx.RBK_WHEEL then
         return "Pad wheel button: [PRESS BUTTON OR COMBO...]"
     end
     local pretty = PAD_BTN_LABELS[settings.pad_button] or settings.pad_button
@@ -3885,6 +4130,8 @@ local function refresh_bind_labels()
         main_page:set_label("bind_kb_mod", vx.kb_mod_label())
         main_page:set_label("bind_pad", pad_bind_label())
         main_page:set_label("bind_pad_mod", vx.pad_mod_label())
+        main_page:set_label("conga_kb", vx.conga_kb_label())
+        main_page:set_label("conga_pad", vx.conga_pad_label())
         if bridge then
             pcall(function()
                 bridge:sync(true)
@@ -3905,6 +4152,12 @@ function vx.finish_rebind(cooldown: number)
 end
 
 local function start_rebind(mode: string)
+    vx.rbk = if mode == "conga_kb" or mode == "conga_pad" then vx.RBK_CONGA else vx.RBK_WHEEL
+    if mode == "conga_kb" then
+        mode = "kb"
+    elseif mode == "conga_pad" then
+        mode = "pad"
+    end
     rebind_mode = mode
     rebind_t = 12.0
     rebind_arm_t = 0.15
@@ -3916,13 +4169,13 @@ local function start_rebind(mode: string)
     pcall(vise.events.emit, "vi_emotes:pose", { cmd = "wheel_lock", hold = "1" })
     refresh_bind_labels()
     if mode == "kb" then
-        toast("Press key (or hold 1st + press 2nd for combo) — ESC cancels, BACKSPACE = B")
+        toast(`{vx.rbk.kname}: press key (or hold 1st + press 2nd for combo) - ESC cancels, BACKSPACE = {DEFAULTS[vx.rbk.k]}`)
     elseif mode == "kb_mod" then
-        toast("Press 2nd KB key for wheel combo — ESC cancels, BACKSPACE = None")
+        toast("Press 2nd KB key for wheel combo - ESC cancels, BACKSPACE = None")
     elseif mode == "pad" then
-        toast("Press pad button (or hold 1st + press 2nd for combo) — ESC cancels, BACKSPACE = D-Pad Left + RS/R3")
+        toast(`{vx.rbk.pname}: press pad button (or hold 1st + press 2nd for combo) - ESC cancels, BACKSPACE = {if vx.rbk == vx.RBK_CONGA then "RS/R3 + D-Pad Up" else "D-Pad Left + RS/R3"}`)
     else
-        toast("Press 2nd pad button for wheel combo — ESC cancels, BACKSPACE = None")
+        toast("Press 2nd pad button for wheel combo - ESC cancels, BACKSPACE = None")
     end
 end
 
@@ -3976,10 +4229,6 @@ if MenuBridge then
             settings.wheel_style = if settings.wheel_style == "CLASSIC" then "FORTNITE" else "CLASSIC"
             save_settings()
             main_page:set_label("wheel_style", `Wheel style: {if settings.wheel_style == "CLASSIC" then "Classic RDR2" else "Fortnite"}`)
-        end)
-        main_page:add_toggle("slow_wheel", "Slow motion on wheel", "Slows down game time while the emote wheel is open.", settings.slow_wheel, function(on)
-            settings.slow_wheel = on
-            save_settings()
         end)
         main_page:add_toggle("wheel_in_vehicle", "Allow wheel in vehicles", "Allow opening the emote wheel while inside vehicles (OFF avoids car radio conflicts).", settings.wheel_in_vehicle, function(on)
             settings.wheel_in_vehicle = on
@@ -4057,6 +4306,10 @@ if MenuBridge then
             settings.party_auto = on
             save_settings()
         end)
+        main_page:add_toggle("quick_party", "Quick Party Mode (Y)", "While an emote plays, press Y (pad) or the Party key (KB/Mouse) to turn Party Mode on or off without opening the emote wheel.", settings.quick_party, function(on)
+            settings.quick_party = on
+            save_settings()
+        end)
         main_page:add_action("radius", radius_label(), "NPC sync recruitment radius from 50 to 500 metres.", function()
             settings.sync_radius = if settings.sync_radius >= 500 then 50 else math.min(500, settings.sync_radius + 50)
             save_settings()
@@ -4068,10 +4321,35 @@ if MenuBridge then
             main_page:set_label("max", max_label())
         end)
 
-        -- the emotes, 20 to a page
-        local per = 20
+        -- Conga Line
+        main_page:add_action("hdr_conga", "--- CONGA LINE ---", "With a moving emote (W) on, people nearby line up single file behind you doing it too.", function() end)
+        main_page:add_action("conga_kb", vx.conga_kb_label(), "Key or combo that starts / stops the Conga Line. Press Enter, then a key, or hold one key and press a 2nd for a combo. BACKSPACE resets to C.", function()
+            start_rebind("conga_kb")
+        end)
+        main_page:add_action("conga_pad", vx.conga_pad_label(), "Pad button or combo for the Conga Line. Press Enter, then a button, or hold one and press a 2nd for a combo. BACKSPACE resets to RS/R3 + D-Pad Up.", function()
+            start_rebind("conga_pad")
+        end)
+        main_page:add_toggle("conga_anywhere", "Conga Line key outside the wheel", "The key / combo also works while the emote wheel is closed (OFF = only inside the wheel).", settings.conga_anywhere, function(on)
+            settings.conga_anywhere = on
+            save_settings()
+        end)
+
+        -- the emotes, 40 to a page. VISE drops the WHOLE combined menu JSON past 1024 values (it then keeps
+        -- showing the last one that fit): root 2, a menu 5, an action 5, a toggle 6. The settings page
+        -- always goes in; emote pages that would not fit are left out (logged)
+        local per = 40
+        local used = 2 + 5
+        for _, it in ipairs(main_page._items) do
+            used += if it.kind == "toggle" then 6 else 5
+        end
         for p = 1, math.ceil(#rdr_emotes / per) do
             local first, last = (p - 1) * per + 1, math.min(p * per, #rdr_emotes)
+            local cost = 5 + 5 * (last - first + 1)
+            if used + cost > 1024 then
+                vise.log(TAG .. `VISE menu: emotes {first}-{#rdr_emotes} left out of the list pages (1024-value menu cap, {used} used)`)
+                break
+            end
+            used += cost
             local page = bridge:add_menu(`vi_emotes_rdr_{p}`, `VI Emotes: {first}-{last}`, "")
             for i = first, last do
                 local emote = rdr_emotes[i]
@@ -4082,7 +4360,10 @@ if MenuBridge then
                 end)
             end
         end
-        bridge:sync(true)
+        if not bridge:sync(true) then
+            vise.log(TAG .. "VISE menu: sync refused")
+        end
+        vise.log(TAG .. `VISE menu: {used} of 1024 values`)
     end)
     if not ok then
         vise.log(TAG .. "VISE menu pages not added: " .. tostring(err))
@@ -4263,7 +4544,7 @@ local function pad_down(name: string): boolean
 end
 
 local function poll_pad_edges()
-    for _, btn in ipairs({ "LB", "RB", "LT", "RT", "B", "X", "Y" }) do
+    for _, btn in ipairs({ "LB", "RB", "LT", "RT", "B", "X", "Y", settings.conga_pad }) do
         pad_prev[btn] = pad_now[btn] == true
         pad_now[btn] = pad_down(btn)
     end
@@ -4401,7 +4682,7 @@ local function open_wheel(open: boolean)
         vx.wheel_release_wait = false
         vise.log(TAG .. `wheel open (src={vx.wheel_src}, hw_pad={tostring(vx.hw_pad_has)}, b={settings.pad_button}, m={settings.pad_mod})`)
         -- settle pad buttons so anything already held when opening does not trigger at once
-        for _, btn in ipairs({ "LB", "RB", "LT", "RT", "B", "X", "Y" }) do
+        for _, btn in ipairs({ "LB", "RB", "LT", "RT", "B", "X", "Y", settings.conga_pad }) do
             local d = pad_down(btn)
             pad_now[btn] = d
             pad_prev[btn] = d
@@ -4747,21 +5028,21 @@ vise.on_tick(function(dt: number)
             toast("Keybind change cancelled")
         elseif key_pressed("BACKSPACE") then
             if rebind_mode == "kb" then
-                settings.wheel_key = DEFAULTS.wheel_key
-                if settings.wheel_key_mod == settings.wheel_key then
-                    settings.wheel_key_mod = ""
+                settings[vx.rbk.k] = DEFAULTS[vx.rbk.k]
+                if settings[vx.rbk.km] == settings[vx.rbk.k] then
+                    settings[vx.rbk.km] = ""
                 end
-                toast("KB wheel key reset to " .. vx.kb_combo_str())
+                toast(vx.rbk.kname .. " key reset to " .. vx.rb_kstr())
             elseif rebind_mode == "kb_mod" then
-                settings.wheel_key_mod = ""
-                toast("KB wheel combo cleared (single key: " .. settings.wheel_key .. ")")
+                settings[vx.rbk.km] = ""
+                toast(vx.rbk.kname .. " combo cleared (single key: " .. settings[vx.rbk.k] .. ")")
             elseif rebind_mode == "pad" then
-                settings.pad_button = DEFAULTS.pad_button
-                settings.pad_mod = DEFAULTS.pad_mod
-                toast("Pad wheel button reset to " .. vx.pad_combo_str())
+                settings[vx.rbk.p] = DEFAULTS[vx.rbk.p]
+                settings[vx.rbk.pm] = DEFAULTS[vx.rbk.pm]
+                toast(vx.rbk.pname .. " button reset to " .. vx.rb_pstr())
             else
-                settings.pad_mod = ""
-                toast("Pad wheel combo cleared (single button: " .. (PAD_BTN_LABELS[settings.pad_button] or settings.pad_button) .. ")")
+                settings[vx.rbk.pm] = ""
+                toast(vx.rbk.pname .. " combo cleared (single button: " .. (PAD_BTN_LABELS[settings[vx.rbk.p]] or settings[vx.rbk.p]) .. ")")
             end
             save_settings()
             vx.finish_rebind(0.35)
@@ -4799,12 +5080,12 @@ vise.on_tick(function(dt: number)
                         break
                     end
                 end
-                settings.wheel_key_mod = k1
-                settings.wheel_key = k2
+                settings[vx.rbk.km] = k1
+                settings[vx.rbk.k] = k2
                 save_settings()
                 vise.log(TAG .. `rebind kb combo: {k1} + {k2}`)
                 vx.finish_rebind(0.35)
-                toast("KB wheel combo set to: " .. vx.kb_combo_str())
+                toast(vx.rbk.kname .. " combo set to: " .. vx.rb_kstr())
             elseif #held_keys == 1 then
                 local k = held_keys[1]
                 if vx.rebind_first == nil then
@@ -4813,41 +5094,41 @@ vise.on_tick(function(dt: number)
                 elseif vx.rebind_first == k then
                     vx.rebind_hold_t += step
                     if vx.rebind_hold_t >= 1.5 then
-                        settings.wheel_key = k
-                        settings.wheel_key_mod = ""
+                        settings[vx.rbk.k] = k
+                        settings[vx.rbk.km] = ""
                         save_settings()
                         vise.log(TAG .. `rebind kb single: {k}`)
                         vx.finish_rebind(0.35)
-                        toast("KB wheel key set to: " .. vx.kb_combo_str())
+                        toast(vx.rbk.kname .. " key set to: " .. vx.rb_kstr())
                     end
                 else
-                    settings.wheel_key_mod = vx.rebind_first
-                    settings.wheel_key = k
+                    settings[vx.rbk.km] = vx.rebind_first
+                    settings[vx.rbk.k] = k
                     save_settings()
                     vise.log(TAG .. `rebind kb combo: {vx.rebind_first} + {k}`)
                     vx.finish_rebind(0.35)
-                    toast("KB wheel combo set to: " .. vx.kb_combo_str())
+                    toast(vx.rbk.kname .. " combo set to: " .. vx.rb_kstr())
                 end
             elseif vx.rebind_first ~= nil then
                 local k = vx.rebind_first
-                settings.wheel_key = k
-                settings.wheel_key_mod = ""
+                settings[vx.rbk.k] = k
+                settings[vx.rbk.km] = ""
                 save_settings()
                 vise.log(TAG .. `rebind kb single: {k}`)
                 vx.finish_rebind(0.35)
-                toast("KB wheel key set to: " .. vx.kb_combo_str())
+                toast(vx.rbk.kname .. " key set to: " .. vx.rb_kstr())
             end
         elseif rebind_mode == "kb_mod" then
             for _, k in ipairs(REBIND_KB_KEYS) do
                 if key_pressed(k) then
-                    if k == settings.wheel_key then
-                        toast("Combo key must be different from " .. settings.wheel_key)
+                    if k == settings[vx.rbk.k] then
+                        toast("Combo key must be different from " .. settings[vx.rbk.k])
                     else
-                        settings.wheel_key_mod = k
+                        settings[vx.rbk.km] = k
                         save_settings()
                         vise.log(TAG .. `rebind kb_mod: {k}`)
                         vx.finish_rebind(0.35)
-                        toast("KB wheel combo set to: " .. vx.kb_combo_str())
+                        toast(vx.rbk.kname .. " combo set to: " .. vx.rb_kstr())
                     end
                     break
                 end
@@ -4868,12 +5149,12 @@ vise.on_tick(function(dt: number)
                         break
                     end
                 end
-                settings.pad_mod = b1
-                settings.pad_button = b2
+                settings[vx.rbk.pm] = b1
+                settings[vx.rbk.p] = b2
                 save_settings()
                 vise.log(TAG .. `rebind pad combo: {b1} + {b2}`)
                 vx.finish_rebind(0.45)
-                toast("Pad wheel combo set to: " .. vx.pad_combo_str())
+                toast(vx.rbk.pname .. " combo set to: " .. vx.rb_pstr())
             elseif #held_btns == 1 then
                 local btn = held_btns[1]
                 if vx.rebind_first == nil then
@@ -4882,43 +5163,43 @@ vise.on_tick(function(dt: number)
                 elseif vx.rebind_first == btn then
                     vx.rebind_hold_t += step
                     if vx.rebind_hold_t >= 1.5 then
-                        settings.pad_button = btn
-                        settings.pad_mod = ""
+                        settings[vx.rbk.p] = btn
+                        settings[vx.rbk.pm] = ""
                         save_settings()
                         vise.log(TAG .. `rebind pad single: {btn}`)
                         vx.finish_rebind(0.40)
-                        toast("Pad wheel bind set to: " .. vx.pad_combo_str())
+                        toast(vx.rbk.pname .. " bind set to: " .. vx.rb_pstr())
                     end
                 else
-                    settings.pad_mod = vx.rebind_first
-                    settings.pad_button = btn
+                    settings[vx.rbk.pm] = vx.rebind_first
+                    settings[vx.rbk.p] = btn
                     save_settings()
                     vise.log(TAG .. `rebind pad combo: {vx.rebind_first} + {btn}`)
                     vx.finish_rebind(0.45)
-                    toast("Pad wheel combo set to: " .. vx.pad_combo_str())
+                    toast(vx.rbk.pname .. " combo set to: " .. vx.rb_pstr())
                 end
             elseif vx.rebind_first ~= nil then
                 local btn = vx.rebind_first
-                settings.pad_button = btn
-                settings.pad_mod = ""
+                settings[vx.rbk.p] = btn
+                settings[vx.rbk.pm] = ""
                 save_settings()
                 vise.log(TAG .. `rebind pad single: {btn}`)
                 vx.finish_rebind(0.40)
-                toast("Pad wheel bind set to: " .. vx.pad_combo_str())
+                toast(vx.rbk.pname .. " bind set to: " .. vx.rb_pstr())
             end
         elseif rebind_mode == "pad_mod" then
             for _, btn in ipairs(REBIND_PAD_BTNS) do
                 if pad_down(btn) then
-                    if btn == settings.pad_button then
-                        toast("Combo button must be different from " .. (PAD_BTN_LABELS[settings.pad_button] or settings.pad_button))
+                    if btn == settings[vx.rbk.p] then
+                        toast("Combo button must be different from " .. (PAD_BTN_LABELS[settings[vx.rbk.p]] or settings[vx.rbk.p]))
                         vx.rebind_wait_release = true
                         vx.rebind_wait_t = 0.0
                     else
-                        settings.pad_mod = btn
+                        settings[vx.rbk.pm] = btn
                         save_settings()
                         vise.log(TAG .. `rebind pad_mod: {btn}`)
                         vx.finish_rebind(0.40)
-                        toast("Pad wheel combo set to: " .. vx.pad_combo_str())
+                        toast(vx.rbk.pname .. " combo set to: " .. vx.rb_pstr())
                     end
                     break
                 end
@@ -4954,9 +5235,25 @@ vise.on_tick(function(dt: number)
         return
     end
 
-    if not ui.wheel_open and settings.wheel_key ~= settings.sync_key and key_pressed(settings.sync_key) then
-        enqueue({ kind = "sync" })
+    -- quick Party Mode: Y / the Party key while an emote plays (or Party Mode is on), wheel closed
+    local qp_y = not ui.wheel_open and settings.pad_button ~= "Y" and settings.pad_mod ~= "Y" and pad_down("Y")
+    local qp_edge = qp_y and not vx.qp_y_prev
+    vx.qp_y_prev = qp_y
+    if not ui.wheel_open and settings.quick_party and (current ~= nil or sync_on or #guest_list > 0) then
+        if (settings.wheel_key ~= settings.sync_key and key_pressed(settings.sync_key)) or qp_edge then
+            enqueue({ kind = "sync" })
+        end
     end
+    -- Conga Line key / combo (its 1st key held, then the 2nd): in the wheel, and with the wheel closed when
+    -- conga_anywhere is on. One edge per press, from the held state (works for pad and KB alike)
+    local ck, ckm, cp, cpm = settings.conga_key, settings.conga_key_mod, settings.conga_pad, settings.conga_pad_mod
+    local kb_ok = ck ~= settings.wheel_key and ck ~= settings.wheel_key_mod and key_down(ck) and (ckm == "" or key_down(ckm))
+    local pad_ok = cp ~= settings.pad_button and cp ~= settings.pad_mod and pad_down(cp) and (cpm == "" or pad_down(cpm))
+    local conga_down = kb_ok or pad_ok
+    if conga_down and not vx.conga_prev and (ui.wheel_open or (settings.conga_anywhere and (current ~= nil or vx.conga_emote))) then
+        enqueue({ kind = "conga" })
+    end
+    vx.conga_prev = conga_down
 
     if wheel_blocked_ctx then
         if ui.wheel_open then
@@ -5145,6 +5442,16 @@ vise.on_tick(function(dt: number)
         return
     end
     local step = if dt > 0 and dt < 0.5 then dt else 1 / 60
+    -- REAL time since this handler last ran: a recruit pass (end of this handler) yields for many frames
+    -- inside one run of the coroutine while dt covers one frame, so with a big party sync_clock /
+    -- current_t crawled (a one-shot emote never ended for the NPCs: they stayed on its last frame)
+    local okt, gt = call("MISC::GET_GAME_TIMER", "->i32")
+    if okt and type(gt) == "number" then
+        if vx.gt_prev and gt > vx.gt_prev then
+            step = math.max(step, math.min(0.5, (gt - vx.gt_prev) / 1000))
+        end
+        vx.gt_prev = gt
+    end
 
     -- ask the plugin whether it is there (it answers vi_emotes:pose_status "ready")
     if not pose.ready and pose.hellos < 10 then
@@ -5173,6 +5480,8 @@ vise.on_tick(function(dt: number)
             do_reset()
         elseif job.kind == "sync" then
             do_sync()
+        elseif job.kind == "conga" then
+            vx.conga_toggle(player_ped(), sync_on or #guest_list > 0, end_sync, toast)
         elseif job.kind == "walk" then
             do_walk(job.on == true)
         elseif job.kind == "fallback" then
@@ -5201,6 +5510,7 @@ vise.on_tick(function(dt: number)
     local ped = player_ped()
     prop_tick(step)
     if is_game_paused() then
+        vx.gt_prev = nil
         return
     end
 
@@ -5280,6 +5590,9 @@ vise.on_tick(function(dt: number)
     end
     if current and ped then
         current_t += step
+        -- no phone while YOU dance (taking it out breaks the emote); Party Mode with you not dancing: current
+        -- is nil, so the phone is free there
+        call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, 0x4CF871D0, false)
         if current_posed then
             set_ik_enabled(ped, false)
             vx.hold_idle_block(ped)
@@ -5290,8 +5603,12 @@ vise.on_tick(function(dt: number)
         if current.walk and current_posed then
             tick_walk(ped, current, walking)
         end
+        vx.conga_tick()
         if vx.partner_emote and #vx.partner_list > 0 then
             vx.guarded("touch", vx.touch_tick, ped, step)
+            if vx.group_moving or sync_clock < vx.group_settle_until then
+                vx.guarded("group_move", vx.group_move_tick, ped, step)
+            end
         end
         -- one-shot emotes (RDR2 mod: loops=0) end with their intro (or one pass of the loop)
         local one_shot = if current.intro_s > 0 then current.intro_s else current.loop_s
@@ -5627,7 +5944,7 @@ function vx.fw.draw_classic(vw: number, vh: number)
             `MOUSE / 1-8 / R-STICK  SELECT     LMB  PLAY     SCROLL / {page_pad}  PAGE     RMB / CIRCLE  CANCEL`,
             0.85, 0.85, 0.9, 0.95)
         text_centered(cx, y0 + size + 44,
-            `{sync} ({settings.sync_key} / TRIANGLE)     RESET / UNSTUCK (R / SQUARE)`,
+            `{sync} ({settings.sync_key} / TRIANGLE)     CONGA ({vx.rb_kstr(vx.RBK_CONGA)})     RESET / UNSTUCK (R / SQUARE)`,
             0.95, 0.86, 0.55, 0.95)
     end)
 end
@@ -5790,14 +6107,29 @@ local function draw_wheel(vw: number, vh: number)
         local idle_w = 6 * sc
         local dh = 5.5 * sc
         local dot_gap = 7 * sc
-        local total_w = (max_dots - 1) * (idle_w + dot_gap) + (if ui.page <= max_dots then active_w else idle_w)
+        -- each dot eases between idle and active (TabNext/TabLast 0.15 s): the active one stretches and lights up,
+        -- the one left shrinks and the others slide along with it
+        local dk = vx.fw.dot_k or {}
+        vx.fw.dot_k = dk
+        local now = sync_clock
+        local ddt = math.clamp(now - (vx.fw.dot_clock or now), 0.0, 0.05)
+        vx.fw.dot_clock = now
+        local ease_k = 1.0 - math.exp(-ddt / 0.05)
+        local total_w = (max_dots - 1) * dot_gap
+        for d = 1, max_dots do
+            local k = dk[d] or (if d == ui.page then 1.0 else 0.0)
+            k += ((if d == ui.page then 1.0 else 0.0) - k) * ease_k
+            dk[d] = k
+            local e = k * k * (3.0 - 2.0 * k)
+            total_w += idle_w + (active_w - idle_w) * e
+        end
         local cur_x = cx - total_w * 0.5
         for d = 1, max_dots do
-            local active = d == ui.page
-            local dw = if active then active_w else idle_w
-            vise.ui.draw_rect(cur_x, dot_y - dh / 2, dw, dh,
-                if active then 1.0 else 0.72, if active then 1.0 else 0.78, if active then 1.0 else 0.90,
-                alpha_all * (if active then 0.96 else 0.36), dh * 0.5)
+            local e = dk[d] * dk[d] * (3.0 - 2.0 * dk[d])
+            local dw = idle_w + (active_w - idle_w) * e
+            local hh = dh * (1.0 + 0.12 * e)
+            vise.ui.draw_rect(cur_x, dot_y - hh / 2, dw, hh, 0.72 + 0.28 * e, 0.78 + 0.22 * e, 0.90 + 0.10 * e,
+                alpha_all * (0.36 + 0.60 * e), hh * 0.5)
             cur_x += dw + dot_gap
         end
     end
@@ -5828,7 +6160,7 @@ local function draw_wheel(vw: number, vh: number)
             local tag_y = math.max(cy + 40 * sc, title_bottom + 7 * sc + ph / 2)
             page_y = math.max(cy + 84 * sc, tag_y + ph / 2 + 18 * sc)
             if sel_emote.group then
-                vx.fw.pill(cx, tag_y, `GROUP EMOTE  •  {#sel_emote.group + 1} PLAYERS`,
+                vx.fw.pill(cx, tag_y, `GROUP EMOTE  |  {#sel_emote.group + 1} PLAYERS`,
                     0.08, 0.56, 0.96, 0.92 * alpha_all, 1, 1, 1, alpha_all, px, py, rnd)
             elseif sel_emote.is_experimental then
                 vx.fw.pill(cx, tag_y, "EXPERIMENTAL PROP",
@@ -5865,9 +6197,10 @@ local function draw_wheel(vw: number, vh: number)
     local sync_txt = if sync_on then "NPC SYNC: ON" else "NPC SYNC"
     local bar_y = cy + base_size * 0.545
     with_font(ff.hint or fonts.small, function()
-        local line1 = `MOUSE / 1-8 / R-STICK  SELECT    •    LMB  PLAY    •    SCROLL / {page_pad}  PAGE    •    RMB / CIRCLE  CANCEL`
+        local line1 = `MOUSE / 1-8 / R-STICK  SELECT    |    LMB  PLAY    |    SCROLL / {page_pad}  PAGE    |    RMB / CIRCLE  CANCEL`
         vx.fw.pill(cx, bar_y, line1, 0.04, 0.06, 0.11, 0.76 * alpha_all, 0.90, 0.93, 0.99, alpha_all, 16 * sc, 6 * sc, 10 * sc, 0.15 * alpha_all)
-        local line2 = `{sync_txt} ({settings.sync_key} / TRIANGLE)    •    RESET (R / SQUARE)`
+        local conga_txt = if vx.conga_emote then "CONGA LINE: ON" else "CONGA LINE"
+        local line2 = `{sync_txt} ({settings.sync_key} / TRIANGLE)    |    {conga_txt} ({vx.rb_kstr(vx.RBK_CONGA)} / {string.upper(vx.rb_pstr(vx.RBK_CONGA))})    |    RESET (R / SQUARE)`
         vx.fw.pill(cx, bar_y + 34 * sc, line2,
             if sync_on then 0.08 else 0.04, if sync_on then 0.36 else 0.06, if sync_on then 0.58 else 0.11,
             0.78 * alpha_all,
@@ -5928,8 +6261,8 @@ vise.ui.on_hud(function()
         local lines = {}
         if settings.show_hud then
             if ui.playing then
-                local note = if ui.music_on then "   •   MUSIC" else ""
-                local walk = if ui.walking then "   •   TRAVERSAL" else ""
+                local note = if ui.music_on then "   |   MUSIC" else ""
+                local walk = if ui.walking then "   |   TRAVERSAL" else ""
                 table.insert(lines, `{string.upper(ui.playing)}{note}{walk}`)
             end
             if ui.sync_count > 0 then
@@ -5944,20 +6277,20 @@ vise.ui.on_hud(function()
             elseif rebind_mode == "pad" then
                 if vx.rebind_first then
                     local bname = PAD_BTN_LABELS[vx.rebind_first] or vx.rebind_first
-                    msg = `HOLDING {string.upper(bname)}  •  PRESS 2ND BUTTON FOR COMBO (OR RELEASE FOR SINGLE)`
+                    msg = `HOLDING {string.upper(bname)}  |  PRESS 2ND BUTTON FOR COMBO (OR RELEASE FOR SINGLE)`
                 else
-                    msg = "PRESS PAD BUTTON (OR HOLD 1ST + PRESS 2ND FOR COMBO)  •  ESC CANCEL"
+                    msg = "PRESS PAD BUTTON (OR HOLD 1ST + PRESS 2ND FOR COMBO)  |  ESC CANCEL"
                 end
             elseif rebind_mode == "pad_mod" then
-                msg = "PRESS 2ND PAD BUTTON FOR COMBO  •  ESC CANCEL  •  BACKSPACE NONE"
+                msg = "PRESS 2ND PAD BUTTON FOR COMBO  |  ESC CANCEL  |  BACKSPACE NONE"
             elseif rebind_mode == "kb" then
                 if vx.rebind_first then
-                    msg = `HOLDING {vx.rebind_first}  •  PRESS 2ND KEY FOR COMBO (OR RELEASE FOR SINGLE)`
+                    msg = `HOLDING {vx.rebind_first}  |  PRESS 2ND KEY FOR COMBO (OR RELEASE FOR SINGLE)`
                 else
-                    msg = "PRESS KEY (OR HOLD 1ST + PRESS 2ND FOR COMBO)  •  ESC CANCEL"
+                    msg = "PRESS KEY (OR HOLD 1ST + PRESS 2ND FOR COMBO)  |  ESC CANCEL"
                 end
             else
-                msg = "PRESS 2ND KEY FOR COMBO  •  ESC CANCEL  •  BACKSPACE NONE"
+                msg = "PRESS 2ND KEY FOR COMBO  |  ESC CANCEL  |  BACKSPACE NONE"
             end
             table.insert(lines, msg)
         elseif ui.toast_t > 0 and ui.toast ~= "" then

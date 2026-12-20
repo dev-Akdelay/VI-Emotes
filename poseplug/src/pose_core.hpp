@@ -135,7 +135,9 @@ struct Entry {
     int32_t parent_entry = -1;
     int32_t child_entry = -1;
     uint32_t flags = 0;
-    V3 dir; // v2: T-pose direction to the child in S space (x right, y forward, z up); v3: the bone's own axis
+    V3 dir; // v2: T-pose direction to the child in S space (x right, y forward, z up); v3: the bone's own axis;
+            // v4: the source bone's rest direction to its child_entry's source bone, in clip model space
+    V3 palm; // v4: the source hand's rest palm normal (clip model space) for hand / finger bones, else zero
 };
 
 struct Clip {
@@ -167,13 +169,13 @@ struct Clip {
         char magic[4]{};
         uint32_t nb = 0, loopv = 0;
         if (std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "VIAN", 4) == 0 &&
-            std::fread(&version, 4, 1, f) == 1 && (version == 2 || version == 3) && std::fread(&fps, 4, 1, f) == 1 &&
+            std::fread(&version, 4, 1, f) == 1 && (version >= 2 && version <= 4) && std::fread(&fps, 4, 1, f) == 1 &&
             std::fread(&frames, 4, 1, f) == 1 && std::fread(&nb, 4, 1, f) == 1 &&
             std::fread(&loopv, 4, 1, f) == 1 && nb > 0 && nb < 256 && frames > 0 && frames < 100000 &&
             fps > 1 && fps < 240) {
             loop = loopv != 0;
             ok = true;
-            if (version == 3)
+            if (version >= 3)
                 ok = std::fread(&loop_start, 4, 1, f) == 1 && std::fread(&flags, 4, 1, f) == 1 && loop_start < frames;
             entries.resize(nb);
             float fr[9];
@@ -183,13 +185,21 @@ struct Clip {
                 if (!ok)
                     break;
                 float d[3];
-                if (std::fread(&e.tag, 4, 1, f) != 1 || (version == 3 && std::fread(&e.alt_tag, 4, 1, f) != 1) ||
+                if (std::fread(&e.tag, 4, 1, f) != 1 || (version >= 3 && std::fread(&e.alt_tag, 4, 1, f) != 1) ||
                     std::fread(&e.parent_entry, 4, 1, f) != 1 || std::fread(&e.child_entry, 4, 1, f) != 1 ||
                     std::fread(&e.flags, 4, 1, f) != 1 || std::fread(d, 4, 3, f) != 3) {
                     ok = false;
                     break;
                 }
                 e.dir = {d[0], d[1], d[2]};
+                if (version >= 4) {
+                    float pn[3];
+                    if (std::fread(pn, 4, 3, f) != 3) {
+                        ok = false;
+                        break;
+                    }
+                    e.palm = {pn[0], pn[1], pn[2]};
+                }
                 if (e.parent_entry >= static_cast<int32_t>(nb) || e.child_entry >= static_cast<int32_t>(nb))
                     ok = false;
             }
@@ -200,7 +210,7 @@ struct Clip {
         }
         std::fclose(f);
         if (!ok) {
-            err = "not a VI Emotes pose file (version 2 or 3)";
+            err = "not a VI Emotes pose file (version 2, 3 or 4)";
             return false;
         }
         // Precompute C1-smooth shortest-path loop-seam closure toward loop_start so non-cyclic
@@ -365,6 +375,9 @@ struct Retarget {
     // than GTA VI's hand, so copying their world rotation fused neighbouring fingers. Mode 1 keeps the
     // game's own metacarpal (bind local, they barely move in the clips), mode 2 applies the clip's
     // local finger rotation on top of the game parent instead of the clip's world rotation.
+    std::vector<Q> rest_turn;      // v4: per entry, the turn of the game bone onto the source rest pose
+    std::vector<Q> target_bind;    // v4: target as prepared for the bind facing (the live basis turns it)
+    int rest_turned = 0, rest_palm = 0;
     std::vector<uint8_t> finger_mode; // per entry: 0 clip world, 1 game metacarpal, 2 clip local on game parent
     bool keep_game_palm = true;
     int finger_fixed = 0;
@@ -395,6 +408,8 @@ struct Retarget {
     // clip exactly as authored (the clips are already hinge-cleaned offline by the converters).
     bool use_elbow_hinge = false;    // force 1-DOF elbow hinge + GTA VI bind forearm twist (v1.2)
     bool use_clavicle_clamp = false; // soft-cap clavicles at ~32 deg from GTA VI bind (v1.2)
+    bool use_foot_ik = true;         // 1.0.58: a foot that would sink into the floor is lifted by bending the knee
+    float foot_ik_lift[2]{0.0f, 0.0f}; // last lift per foot (diagnostics)
     std::vector<int> leg_chain;    // ancestors + leg_bones in parents-first order
     std::vector<int> leg_parent_idx; // parent index inside leg_chain (-1 if root)
     int leg_idx_lf = -1, leg_idx_lto = -1, leg_idx_rf = -1, leg_idx_rto = -1;
@@ -407,6 +422,30 @@ struct Retarget {
     float ref_toe_z = 0.0f;
     bool has_toes = false;
     float ground_bias = 0.0f;      // subtracted along up_axis so lowest foot sits on floor
+    // 1.0.56: per-frame ground bias. One bias for the whole clip came from its single lowest frame (a squat, a
+    // landing), so on every other frame the planted foot hovered by that much (Toony Stride: 6 cm). Now each frame
+    // whose lowest foot is near the floor puts it ON the floor; frames with both feet up (jumps, kicks) keep the
+    // bias of the grounded frames around them, so jumps stay jumps. Smoothed (1.0.57: gaussian, 0.3 s).
+    std::vector<float> bias_curve;
+    std::vector<float> bias_fc;    // per-frame lowest-foot clearance (diagnostics)
+    float bias_at(const Clip& clip, float t) const
+    {
+        if (bias_curve.empty() || bias_curve.size() != clip.frames || clip.frames == 0)
+            return ground_bias;
+        float fpos = std::fmax(0.0f, t * clip.fps);
+        const float n = static_cast<float>(clip.frames);
+        const float ls = static_cast<float>(clip.loop_start);
+        if (clip.loop && fpos >= n && n > ls)
+            fpos = ls + std::fmod(fpos - ls, n - ls);
+        else if (fpos > n - 1.0f)
+            fpos = n - 1.0f;
+        uint32_t f0 = static_cast<uint32_t>(fpos);
+        if (f0 >= clip.frames)
+            f0 = clip.frames - 1;
+        const float a = fpos - std::floor(fpos);
+        const uint32_t f1 = (f0 + 1 < clip.frames) ? (f0 + 1) : (clip.loop ? clip.loop_start : f0);
+        return bias_curve[f0] + (bias_curve[f1] - bias_curve[f0]) * a;
+    }
     int mapped = 0;
     int axes_same = 0, axes_flipped = 0, axes_turned = 0; // v3: how the game's bone axes compare
     float axes_median_deg = 0;
@@ -478,6 +517,8 @@ struct Retarget {
         // (including exact loop_blend tail slerp) with 0.0000m accuracy in <0.1 ms even on 1000+ frame clips.
         const uint32_t step = clip.frames > 2400u ? 2u : 1u;
         float min_clear = 1e9f;
+        std::vector<float> fc(clip.frames, 1e9f);
+        bias_curve.clear();
         for (uint32_t f = 0; f < clip.frames; f += step) {
             const float* fr = &clip.data[static_cast<size_t>(f) * str];
             float bw = 0.0f;
@@ -531,12 +572,109 @@ struct Retarget {
             }
             if (c < min_clear)
                 min_clear = c;
+            fc[f] = c;
+            if (step > 1 && f + 1 < clip.frames)
+                fc[f + 1] = c;
         }
         if (min_clear < 1e8f) {
             // Keep ground bias within realistic standing-height bounds so elevated/corrupt frames
             // can never lift a ped 30+ cm into the air.
             ground_bias = std::fmax(-0.12f, std::fmin(0.15f, min_clear));
             has_ground_ref = true;
+            bias_fc = fc;
+            build_bias_curve(fc, clip.fps, clip.loop, clip.loop_start);
+        }
+    }
+
+    // per-frame bias from the per-frame lowest-foot clearance fc (see bias_curve)
+    void build_bias_curve(const std::vector<float>& fc, float fps, bool loop, uint32_t loop_start)
+    {
+        const size_t n = fc.size();
+        bias_curve.clear();
+        if (n < 2)
+            return;
+        constexpr float kGrounded = 0.04f; // lowest foot within 4 cm of the floor: that foot stands on it
+        std::vector<float> b(n, 0.0f);
+        std::vector<uint8_t> g(n, 0);
+        size_t ng = 0;
+        for (size_t f = 0; f < n; ++f) {
+            if (fc[f] < 1e8f && fc[f] <= kGrounded) {
+                b[f] = fc[f];
+                g[f] = 1;
+                ++ng;
+            }
+        }
+        if (ng == 0)
+            return; // never on the floor: the single clip bias
+        // feet-up frames: the bias of the grounded frames before / after them, blended across
+        size_t prev = n;
+        for (size_t f = 0; f < n; ++f) {
+            if (g[f]) {
+                if (prev == n) {
+                    for (size_t k = 0; k < f; ++k)
+                        b[k] = b[f];
+                } else if (f > prev + 1) {
+                    for (size_t k = prev + 1; k < f; ++k) {
+                        const float u = static_cast<float>(k - prev) / static_cast<float>(f - prev);
+                        b[k] = b[prev] + (b[f] - b[prev]) * u;
+                    }
+                }
+                prev = f;
+            }
+        }
+        for (size_t k = prev + 1; k < n; ++k)
+            b[k] = b[prev];
+        // 1.0.57: a wide gaussian (sigma 0.3 s), not +-3 frames. Following the planted foot step by step moved the
+        // whole body up and down at every step (2-3 cm, Toony Stride): the ped hopped. Now the bias only follows
+        // slow changes (a squat held, kneeling), the steps keep the clip's own bob. Looping clips smooth across the
+        // loop seam, so there is no jump when the loop wraps.
+        const float sig = std::fmax(1.0f, 0.30f * fps);
+        const long long rad = static_cast<long long>(std::ceil(3.0f * sig));
+        const long long nn = static_cast<long long>(n);
+        const long long ls = loop && loop_start < n ? static_cast<long long>(loop_start) : nn;
+        const long long ll = nn - ls;
+        bias_curve.assign(n, 0.0f);
+        for (long long f = 0; f < nn; ++f) {
+            float sum = 0.0f, wsum = 0.0f, sq = 0.0f;
+            for (long long d = -rad; d <= rad; ++d) {
+                long long k = f + d;
+                if (ll >= 2 && f >= ls) { // loop frames: circular inside the loop
+                    k = ls + ((k - ls) % ll + ll) % ll;
+                } else if (ll >= 2 && k >= nn) {
+                    k = ls + (k - ls) % ll;
+                } else {
+                    k = std::max(0LL, std::min(nn - 1, k));
+                }
+                const float w = std::exp(-0.5f * static_cast<float>(d * d) / (sig * sig));
+                sum += b[static_cast<size_t>(k)] * w;
+                sq += b[static_cast<size_t>(k)] * b[static_cast<size_t>(k)] * w;
+                wsum += w;
+            }
+            // 1.0.58: half a standard deviation above the mean planted level: the body sits a bit lower, so the
+            // stance foot floats less; where it would dip under the floor the foot IK (evaluate) lifts it
+            const float mean = sum / wsum;
+            const float sd = std::sqrt(std::fmax(0.0f, sq / wsum - mean * mean));
+            bias_curve[static_cast<size_t>(f)] = std::fmax(-0.12f, std::fmin(0.15f, mean + 0.5f * sd));
+        }
+        // intro -> loop: the first loop frame is smoothed across the seam (the loop's end), the intro frames before
+        // it across the intro; the intro's last second eases onto the loop's value so that switch has no step either
+        if (ll >= 2 && ls > 0 && ls < nn) {
+            float sum = 0.0f, wsum = 0.0f, sq = 0.0f;
+            for (long long d = -rad; d <= rad; ++d) {
+                const long long k = std::max(0LL, std::min(nn - 1, ls + d));
+                const float w = std::exp(-0.5f * static_cast<float>(d * d) / (sig * sig));
+                sum += b[static_cast<size_t>(k)] * w;
+                sq += b[static_cast<size_t>(k)] * b[static_cast<size_t>(k)] * w;
+                wsum += w;
+            }
+            const float mean = sum / wsum;
+            const float sd = std::sqrt(std::fmax(0.0f, sq / wsum - mean * mean));
+            const float delta = bias_curve[static_cast<size_t>(ls)] - std::fmax(-0.12f, std::fmin(0.15f, mean + 0.5f * sd));
+            const long long f0 = std::max(0LL, ls - rad);
+            for (long long f = f0; f < ls; ++f) {
+                const float u = static_cast<float>(f - f0 + 1) / static_cast<float>(ls - f0 + 1);
+                bias_curve[static_cast<size_t>(f)] += delta * u * u * (3.0f - 2.0f * u);
+            }
         }
     }
 
@@ -626,7 +764,8 @@ struct Retarget {
                 // Snap to exact model-space forward (+Y or -Y relative to bind_basis) so the
                 // emote faces where the ped is looking without baking idle shoulder twist or
                 // mid-turn yaw into walking emotes (which causes sideways foot-sliding).
-                const V3 bind_fwd = norm(rotate(bind_basis, V3{0, 1, 0}));
+                // the clip's own forward (+Y in RDR2 clips, the body frame's forward column in v4: Fortnite faces -Y)
+                const V3 bind_fwd = norm(rotate(qnorm(mul(bind_basis, clip.body)), V3{0, 1, 0}));
                 // The skeleton's bind pose faces the opposite way of a ped standing in the game (tested in
                 // game: 1.0.25 without the flip and 1.0.26 deciding from the bind pose both came out 180 deg
                 // wrong), so a partner decided from the bind pose takes the other basis.
@@ -638,9 +777,16 @@ struct Retarget {
                     basis = bind_basis;
                 }
                 used_live_basis = true;
-                for (size_t e = 0; e < clip.entries.size(); ++e) {
-                    if ((clip.entries[e].flags & kModeMask) == kAlignAxis && e < axis_fix.size())
-                        target[e] = qnorm(mul(basis, axis_fix[e]));
+                if (clip.version >= 4) {
+                    // v4 targets are whole rest turns in the bind facing: turn all of them with the basis
+                    const Q turn = qnorm(mul(basis, conj(bind_basis)));
+                    for (size_t e = 0; e < clip.entries.size() && e < target_bind.size(); ++e)
+                        target[e] = qnorm(mul(turn, target_bind[e]));
+                } else {
+                    for (size_t e = 0; e < clip.entries.size(); ++e) {
+                        if ((clip.entries[e].flags & kModeMask) == kAlignAxis && e < axis_fix.size())
+                            target[e] = qnorm(mul(basis, axis_fix[e]));
+                    }
                 }
             }
         }
@@ -749,7 +895,7 @@ struct Retarget {
                 basis = qnorm(mul(from_columns(right, fwd, up), conj(clip.body)));
         }
         bind_basis = basis;
-        up_axis = norm(rotate(basis, V3{0, 0, 1}));
+        up_axis = norm(rotate(qnorm(mul(basis, clip.body)), V3{0, 0, 1}));
         if (len(up_axis) < 0.5f)
             up_axis = {0, 0, 1};
 
@@ -797,12 +943,71 @@ struct Retarget {
         axes_same = axes_flipped = axes_turned = 0;
         turned_detail.clear();
         target.assign(ne, Q{});
+        rest_turn.assign(ne, Q{});
+        rest_turned = rest_palm = 0;
+        // v4 (rest-delta clips, retarget after dreddsy/GTA-6-Emotes): the game bone is first turned so it
+        // points where the source bone points at rest (and, for hands / fingers, so the palm planes match),
+        // then the clip's per-frame delta from the source rest pose is applied on top of it.
+        V3 game_palm_n[2]{};
+        int game_hand[2] = {-1, -1};
+        if (clip.version >= 4) {
+            const char* nm[2][4] = {{"SKEL_L_Finger11", "SKEL_L_Finger41", "SKEL_L_Finger21", "SKEL_L_Hand"},
+                                    {"SKEL_R_Finger11", "SKEL_R_Finger41", "SKEL_R_Finger21", "SKEL_R_Hand"}};
+            for (int side = 0; side < 2; ++side) {
+                const int i1 = bone_of(nm[side][0]), p1 = bone_of(nm[side][1]), m1 = bone_of(nm[side][2]), h = bone_of(nm[side][3]);
+                game_hand[side] = h;
+                if (i1 >= 0 && p1 >= 0 && m1 >= 0 && h >= 0) {
+                    const V3 n = cross(bind_world_pos[i1] - bind_world_pos[p1], bind_world_pos[m1] - bind_world_pos[h]);
+                    if (len(n) > 1e-6f)
+                        game_palm_n[side] = norm(n);
+                }
+            }
+        }
         for (size_t e = 0; e < ne; ++e) {
             const Entry& en = clip.entries[e];
             const int b = entry_bone(s, static_cast<int>(e));
             if (b < 0)
                 continue;
             const uint32_t mode = en.flags & kModeMask;
+            if (clip.version >= 4) {
+                Q al{};
+                if (mode == kAlignAxis && en.child_entry >= 0) {
+                    const int c = entry_bone(s, en.child_entry);
+                    const V3 t = rotate(basis, en.dir);
+                    if (c >= 0 && len(t) > 0.5f) {
+                        const V3 a = bind_world_pos[c] - bind_world_pos[b];
+                        if (len(a) > 1e-4f) {
+                            const V3 an = norm(a), tn = norm(t);
+                            al = from_to(an, tn);
+                            ++rest_turned;
+                            int side = -1;
+                            for (int sd = 0; sd < 2; ++sd)
+                                if (game_hand[sd] >= 0 && (b == game_hand[sd] || is_ancestor(s, game_hand[sd], b)))
+                                    side = sd;
+                            if (side >= 0 && len(en.palm) > 0.5f && len(game_palm_n[side]) > 0.5f) {
+                                // twist about the bone so the game palm normal lands in the source palm's plane
+                                const V3 n = rotate(al, game_palm_n[side]);
+                                const V3 bn = norm(rotate(basis, en.palm));
+                                const V3 p = n - tn * dot(n, tn), r = bn - tn * dot(bn, tn);
+                                if (len(p) > 1e-4f && len(r) > 1e-4f) {
+                                    const V3 pu = norm(p), ru = norm(r);
+                                    const float tw = std::atan2(dot(cross(pu, ru), tn), dot(pu, ru));
+                                    const float sh = std::sin(0.5f * tw);
+                                    al = qnorm(mul(Q{tn.x * sh, tn.y * sh, tn.z * sh, std::cos(0.5f * tw)}, al));
+                                    ++rest_palm;
+                                }
+                            }
+                        }
+                    }
+                } else if (mode == kAlignParent && en.parent_entry >= 0) {
+                    al = rest_turn[en.parent_entry];
+                }
+                rest_turn[e] = al;
+                fix[e] = Q{};
+                fix_set[e] = 1;
+                target[e] = qnorm(mul(al, bind_world_rot[b]));
+                continue;
+            }
             if (mode == kAlignAxis) {
                 // The clip bone points along en.dir in its own frame. Find the game bone's own
                 // direction to the nearest mapped bone down the clip's chain, and turn it onto dir.
@@ -863,9 +1068,10 @@ struct Retarget {
             target[e] = qnorm(mul(fix[e], bind_world_rot[b]));
         }
         axis_fix = fix;
+        target_bind = target;
         finger_mode.assign(ne, 0);
         finger_fixed = 0;
-        if (keep_game_palm && clip.version >= 3) {
+        if (keep_game_palm && clip.version == 3) {
             for (const char* side : {"L", "R"}) {
                 for (int f = 0; f < 5; ++f) {
                     for (int k = 0; k < 4; ++k) {
@@ -1337,13 +1543,130 @@ struct Retarget {
             o.y = std::fmax(-0.75f, std::fmin(0.75f, o.y));
             o.z = std::fmax(-0.90f, std::fmin(0.85f, o.z));
             if (has_ground_ref)
-                o = o - up_axis * ground_bias;
+                o = o - up_axis * bias_at(clip, t);
             o.z = std::fmax(-1.00f, std::fmin(0.95f, o.z));
         } else {
             // keep the body over its feet: no more than 25 cm sideways, 40 cm down, 15 cm up
             o.x = std::fmax(-0.25f, std::fmin(0.25f, o.x));
             o.y = std::fmax(-0.25f, std::fmin(0.25f, o.y));
             o.z = std::fmax(-0.40f, std::fmin(0.15f, o.z));
+        }
+        // 1.0.58: planted feet stay on the floor. On a GTA leg the Fortnite stance foot dips 3-5 cm under the floor
+        // and bobs 1-4 cm over it within one step; moving the whole body to follow it made the peds hop (1.0.56),
+        // leaving it made the feet sink and bounce. Now the body keeps the clip's own motion and a 2-bone leg IK
+        // (thigh + calf, the foot keeps its world rotation, toes follow) puts a planted foot on the floor.
+        foot_ik_lift[0] = foot_ik_lift[1] = 0.0f;
+        if (use_foot_ik && has_ground_ref && (clip.flags & kClipMetres) && !leg_chain.empty() && leg_idx_lf >= 0 &&
+            leg_idx_rf >= 0) {
+            const size_t nl = leg_chain.size();
+            std::vector<Q>& lr = fk_rot;
+            std::vector<V3>& lpv = fk_pos;
+            lr.resize(nl);
+            lpv.resize(nl);
+            const Q root_fix = used_live_idle ? Q{} : qnorm(mul(basis, conj(bind_basis)));
+            for (size_t i = 0; i < nl; ++i) {
+                const int b = leg_chain[i];
+                const int pi = leg_parent_idx[i];
+                const Q pw = pi >= 0 ? lr[static_cast<size_t>(pi)] : Q{};
+                if (in_write[b])
+                    lr[i] = world[b];
+                else
+                    lr[i] = pi >= 0 ? qnorm(mul(pw, idle_local_rot[b])) : qnorm(mul(root_fix, idle_local_rot[b]));
+                V3 lp = idle_local_pos[b];
+                const int pk = (b >= 0 && b < static_cast<int>(pos_slot.size())) ? pos_slot[b] : -1;
+                if (pk >= 0 && pk < static_cast<int>(pos_base.size()))
+                    lp = pos_base[static_cast<size_t>(pk)] + rotate(conj(pw), o);
+                lpv[i] = pi >= 0 ? (lpv[static_cast<size_t>(pi)] + rotate(pw, lp)) : lp;
+            }
+            auto chain_idx = [&](int b) -> int {
+                for (size_t i = 0; i < nl; ++i)
+                    if (leg_chain[i] == b)
+                        return static_cast<int>(i);
+                return -1;
+            };
+            auto write_idx = [&](int b) -> int {
+                for (size_t i = 0; i < write.size(); ++i)
+                    if (write[i] == b)
+                        return static_cast<int>(i);
+                return -1;
+            };
+            constexpr float kPin = 0.03f, kFree = 0.07f, kMaxLift = 0.10f, kMaxDrop = 0.06f;
+            for (int side = 0; side < 2; ++side) {
+                const int bt = leg_bones[side * 4 + 0], bcf = leg_bones[side * 4 + 1], bf = leg_bones[side * 4 + 2];
+                if (bt < 0 || bcf < 0 || bf < 0 || s.parent[bcf] != bt || s.parent[bf] != bcf)
+                    continue;
+                const int it = chain_idx(bt), ic = chain_idx(bcf), iff = chain_idx(bf);
+                const int ito = side == 0 ? leg_idx_lto : leg_idx_rto;
+                if (it < 0 || ic < 0 || iff < 0)
+                    continue;
+                float c = dot(lpv[static_cast<size_t>(iff)], up_axis) - ref_ankle_z;
+                if (has_toes && ito >= 0)
+                    c = std::fmin(c, dot(lpv[static_cast<size_t>(ito)], up_axis) - ref_toe_z);
+                // planted (lowest point within 3 cm of the floor, or under it): pinned onto the floor; 3-7 cm: let
+                // go smoothly (the height mapping stays smooth, no kink); higher: a swinging foot, untouched
+                float lift = 0.0f;
+                if (c <= kPin)
+                    lift = -c;
+                else if (c < kFree) {
+                    const float u = (c - kPin) / (kFree - kPin);
+                    lift = -c * (1.0f - u * u * (3.0f - 2.0f * u));
+                }
+                lift = std::fmax(-kMaxDrop, std::fmin(kMaxLift, lift));
+                if (std::fabs(lift) < 1e-4f)
+                    continue;
+                const int wt = write_idx(bt), wc = write_idx(bcf), wf = write_idx(bf);
+                if (wt < 0 || wc < 0 || (writable && (!writable[wt] || !writable[wc])))
+                    continue;
+                const V3 hip = lpv[static_cast<size_t>(it)];
+                const V3 p_e = lpv[static_cast<size_t>(ic)] - hip;
+                const V3 p_w = lpv[static_cast<size_t>(iff)] - hip;
+                const float l1 = len(p_e), l2 = len(p_w - p_e), w_len = len(p_w);
+                if (l1 < 0.05f || l2 < 0.05f || w_len < 1e-3f)
+                    continue;
+                V3 ik_t = p_w + up_axis * lift;
+                float d_t = len(ik_t);
+                const float d_min = std::fabs(l1 - l2) + 0.03f, d_max = (l1 + l2) * 0.995f;
+                if (d_t > d_max) {
+                    ik_t = ik_t * (d_max / d_t);
+                    d_t = d_max;
+                } else if (d_t < d_min) {
+                    ik_t = ik_t * (d_min / d_t);
+                    d_t = d_min;
+                }
+                const V3 t_dir = ik_t * (1.0f / d_t);
+                const Q q_aim = from_to(p_w * (1.0f / w_len), t_dir);
+                const V3 e_hint = rotate(q_aim, p_e);
+                V3 p_vec = e_hint - t_dir * dot(e_hint, t_dir);
+                if (len(p_vec) < 1e-3f)
+                    continue;
+                const V3 p_dir = norm(p_vec);
+                const float cos_a = std::fmax(-1.0f, std::fmin(1.0f, (l1 * l1 + d_t * d_t - l2 * l2) / (2.0f * l1 * d_t)));
+                const float sin_a = std::sqrt(std::fmax(0.0f, 1.0f - cos_a * cos_a));
+                const V3 u_old = p_e * (1.0f / l1);
+                const V3 f_old = (p_w - p_e) * (1.0f / l2);
+                const V3 u_new = norm(t_dir * cos_a + p_dir * sin_a);
+                const V3 f_new = norm(ik_t - u_new * l1);
+                if (len(u_new) < 0.5f || len(f_new) < 0.5f)
+                    continue;
+                const Q du = from_to(u_old, u_new);
+                const Q df = from_to(norm(rotate(du, f_old)), f_new);
+                const Q w_foot = world[bf];
+                world[bt] = qnorm(mul(du, world[bt]));
+                world[bcf] = qnorm(mul(df, mul(du, world[bcf])));
+                world[bf] = w_foot;
+                auto set_local = [&](int wi, int b) {
+                    const Q pw = parent_world(s.parent[b]);
+                    Q lq = qnorm(mul(conj(pw), world[b]));
+                    if (qdot(lq, s.bind_rot[b]) < 0.0f)
+                        lq = {-lq.x, -lq.y, -lq.z, -lq.w};
+                    out_rot[static_cast<size_t>(wi)] = lq;
+                };
+                set_local(wt, bt);
+                set_local(wc, bcf);
+                if (wf >= 0 && (!writable || writable[wf]))
+                    set_local(wf, bf);
+                foot_ik_lift[side] = lift;
+            }
         }
         out_pos.resize(pos_bones.size());
         for (size_t k = 0; k < pos_bones.size(); ++k) {
@@ -1401,7 +1724,7 @@ struct Retarget {
             o.y = std::fmax(-0.75f, std::fmin(0.75f, o.y));
             o.z = std::fmax(-0.90f, std::fmin(0.85f, o.z));
             if (has_ground_ref)
-                o = o - up_axis * ground_bias;
+                o = o - up_axis * bias_at(clip, t);
             o.z = std::fmax(-1.00f, std::fmin(0.95f, o.z));
         } else {
             o.x = std::fmax(-0.25f, std::fmin(0.25f, o.x));

@@ -121,6 +121,7 @@ static int run(const Clip& clip, int convention, bool game_palm = false)
                 s.entry_bone[e] = i;
 
     Retarget r;
+    r.use_foot_ik = false; // direction checks vs the clip; the foot IK bends legs on purpose
     r.keep_game_palm = game_palm;
     if (!r.prepare(clip, s)) {
         std::printf("FAIL prepare: %s\n", r.note.c_str());
@@ -223,6 +224,7 @@ static int run(const Clip& clip, int convention, bool game_palm = false)
         std::vector<V3> live_pos = s.bind_pos;
         live_rot[r.root_bone] = qnorm(mul(qz(180), live_rot[r.root_bone]));
         live_pos[r.root_bone].z -= 0.08f; // simulate standing idle 8 cm lower than bind pose
+        r.use_foot_ik = true; // the feet as they end up in game (foot IK on)
         r.configure_grounding(clip, s, {r.root_bone}, live_rot, live_pos);
         float min_clear = 1e9f;
         for (uint32_t f = 0; f < clip.frames; ++f) {
@@ -258,6 +260,7 @@ static int run(const Clip& clip, int convention, bool game_palm = false)
         if (!g_ok)
             ++bad;
 
+        r.use_foot_ik = false; // rotation checks below compare with the clip itself
         // Regression test: tilted live SKEL_ROOT (40 deg) + missing parent track (Spine_Root / Clavicle)
         // must still land writable children at the exact upright world orientation.
         {

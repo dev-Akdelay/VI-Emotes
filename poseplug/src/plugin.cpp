@@ -178,6 +178,7 @@ struct Active {
     uint8_t handle[16]{};
     double t_start = 0;               // clip playback clock origin (synced/phase-matched)
     double t_origin = 0.0;            // original emote clock origin (preserved across stand<->walk keep_phase)
+    double origin_intro = -1.0;       // 1.0.59: intro length (s) of the timeline t_origin belongs to; <0 = this clip's
     double t_created = 0;             // wall-clock creation time (drives blend-in and timeout)
     float blend_in = kBlendIn;
     std::atomic<float> rate{1.0f};    // playback speed multiplier (walking stride sync)
@@ -1510,8 +1511,9 @@ bool prepare(Active& a, const float* frame, const uint8_t* records, int fast_n)
                              a.rt.axes_same, a.rt.axes_flipped, a.rt.axes_turned,
                              a.rt.turned_detail.empty() ? "" : " >20d:", a.rt.turned_detail.c_str());
     if (a.clip->version >= 3 && len > 0 && len < static_cast<int>(sizeof(buf))) {
-        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd), fingers %d",
-                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f, a.rt.finger_fixed);
+        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd), fingers %d, v%u rest %d palm %d",
+                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f, a.rt.finger_fixed,
+                      a.clip->version, a.rt.rest_turned, a.rt.rest_palm);
     }
     a.note = buf;
     return true;
@@ -1563,8 +1565,9 @@ bool prepare_from_cached(Active& a, const Active& old)
                              a.rt.axes_same, a.rt.axes_flipped, a.rt.axes_turned,
                              a.rt.turned_detail.empty() ? "" : " >20d:", a.rt.turned_detail.c_str());
     if (a.clip->version >= 3 && len > 0 && len < static_cast<int>(sizeof(buf)))
-        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd), fingers %d",
-                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f, a.rt.finger_fixed);
+        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd), fingers %d, v%u rest %d palm %d",
+                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f, a.rt.finger_fixed,
+                      a.clip->version, a.rt.rest_turned, a.rt.rest_palm);
     a.note = buf;
     return true;
 }
@@ -1586,6 +1589,7 @@ float compute_weight(const Active& a, double now)
 {
     const float elapsed = static_cast<float>(now - a.t_created);
     float w = std::fmin(1.0f, std::fmax(0.0f, elapsed) / a.blend_in);
+    w = w * w * (3.0f - 2.0f * w); // 1.0.56: eased in and out (a linear ramp starts and ends with a visible kink)
     const double ts = a.t_stop.load(std::memory_order_acquire);
     if (ts > 0)
         w *= std::fmin(1.0f, std::fmax(0.0f, 1.0f - static_cast<float>(now - ts) / kBlendOut));
@@ -2733,7 +2737,7 @@ Slot* slot_of(const uint8_t handle[16])
 }
 
 void play(const std::string& clip_name, const std::string& hex, bool from_loop, bool sync, bool keep_phase, bool is_player,
-          const std::string& sync_clip = {}, bool fixed_facing = false)
+          const std::string& sync_clip = {}, bool fixed_facing = false, float blend_s = 0.0f)
 {
     for (char c : clip_name)
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
@@ -2822,17 +2826,31 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
     a->t_origin = a->t_start;
     Active* old = sl->cur.load(std::memory_order_acquire);
     if (keep_phase && old && old->clip) {
+        // 1.0.59: the emote's timeline is (origin, origin_intro). A _move clip is the stand clip's loop with
+        // the intro cut off (move frame 0 = stand frame loop_start), so the phase is carried in LOOP time:
+        // phase = elapsed - origin_intro. 1.0.58 took elapsed - new_intro, which put stand -> walk of every
+        // moving emote with an intro off by the whole intro (Peko Rap 2.37 s: the 0.6 s blend between two
+        // unrelated poses = the jerks); walk -> stand was right only because origin_intro = new_intro there.
         const double origin = (old->t_origin > 0.0) ? old->t_origin : old->t_start;
+        const double oi = (old->origin_intro >= 0.0) ? old->origin_intro : old->clip->intro_duration();
         a->t_origin = origin;
+        a->origin_intro = oi;
         const double elapsed = std::fmax(0.0, now - origin);
         const double new_intro = clip->intro_duration();
         const double new_loop = (clip->frames > clip->loop_start && clip->fps > 0.0f)
                                     ? static_cast<double>(clip->frames - clip->loop_start) / clip->fps
                                     : 0.0;
-        if (elapsed < new_intro) {
-            a->t_start = origin;
+        if (elapsed < oi) {
+            if (std::fabs(new_intro - oi) < 1e-3) {
+                a->t_start = origin; // same layout: go on with the intro
+            } else {
+                // still in the intro and the new clip has none (walking during the intro): the loop starts
+                // now, and the timeline is re-anchored so the switch back lands on the same beat
+                a->t_start = now - new_intro;
+                a->t_origin = now - oi;
+            }
         } else {
-            const double phase = (new_loop > 1e-4) ? std::fmod(elapsed - new_intro, new_loop) : 0.0;
+            const double phase = (new_loop > 1e-4) ? std::fmod(elapsed - oi, new_loop) : 0.0;
             a->t_start = now - (new_intro + phase);
         }
     } else if (sync) {
@@ -2848,6 +2866,7 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
             if (o->clip_name == match_name) {
                 a->t_start = o->t_start;
                 a->t_origin = (o->t_origin > 0.0) ? o->t_origin : o->t_start;
+                a->origin_intro = (o->origin_intro >= 0.0) ? o->origin_intro : o->clip->intro_duration();
                 move_match = nullptr;
                 break;
             }
@@ -2880,11 +2899,13 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
             if (prepare_from_cached(*a, *old))
                 a->prep.store(1, std::memory_order_release);
         }
-        // blend from the clip the ped is doing now
-        a->blend_in = kBlendSwitch;
+        // blend from the clip the ped is doing now (1.0.56: the script may ask a longer one, e.g. the 0.6 s
+        // walk <-> stand switch of moving emotes)
+        const float bl = (blend_s > 0.0f) ? std::fmax(0.05f, std::fmin(1.5f, blend_s)) : kBlendSwitch;
+        a->blend_in = bl;
         // the old clip stays at full weight while the new one blends in over it, then fades
         if (old->t_stop.load() == 0)
-            old->t_stop.store(now + kBlendSwitch, std::memory_order_release);
+            old->t_stop.store(now + bl, std::memory_order_release);
     }
     const int index = static_cast<int>(sl - g.slots);
     Active* replaced_prev = nullptr;
@@ -2929,7 +2950,7 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
     const std::string_view json(payload.data ? payload.data : "", payload.len);
     const std::string cmd = json_str(json, "cmd");
     if (cmd == "hello") {
-        status(std::string(R"({"cmd":"ready","version":"1.0.51","music":"1","shop":")") +
+        status(std::string(R"({"cmd":"ready","version":"1.0.59","music":"1","shop":")") +
                (g.last_reported_shop ? "1" : "0") + R"(","in_shop":")" +
                (g.last_reported_in_shop ? "1" : "0") + R"("})");
         reset_pad_bridge_sync();
@@ -3264,9 +3285,11 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
         for (char c : sync_clip)
             if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
                 sync_clip_ok = false;
+        const std::string blend_str = json_str(json, "blend");
+        const float blend_s = blend_str.empty() ? 0.0f : std::strtof(blend_str.c_str(), nullptr);
         play(json_str(json, "clip"), hex, json_str(json, "loop") == "1", is_sync,
              json_str(json, "keep_phase") == "1", is_player, sync_clip_ok ? sync_clip : std::string(),
-             json_str(json, "fixed_facing") == "1");
+             json_str(json, "fixed_facing") == "1", blend_s == blend_s ? blend_s : 0.0f);
     } else if (cmd == "stop") {
         const std::string hex = json_str(json, "ped");
         uint8_t handle[16];
@@ -3333,6 +3356,7 @@ void tick_slot(Slot& sl, int index, bool& logged)
                 nb->dormant_t = wnow;
                 nb->t_start = a->t_start;
                 nb->t_origin = a->t_origin;
+                nb->origin_intro = a->origin_intro;
                 nb->t_created = anow;
                 nb->blend_in = 0.08f;
                 {
@@ -3369,6 +3393,7 @@ void tick_slot(Slot& sl, int index, bool& logged)
             }
             nb->t_start = a->t_start;
             nb->t_origin = a->t_origin;
+            nb->origin_intro = a->origin_intro;
             nb->t_created = anow;
             nb->blend_in = 0.08f;
             {
@@ -3460,6 +3485,7 @@ void tick_slot(Slot& sl, int index, bool& logged)
             }
             nb->t_start = a->t_start;
             nb->t_origin = a->t_origin;
+            nb->origin_intro = a->origin_intro;
             nb->t_created = anow;
             nb->blend_in = 0.08f;
             nb->dg_prog_t = wnow; // give the new one its own 1.5 s before it can count as stale
@@ -5697,7 +5723,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return st;
     if (g.host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "vi-emotes-pose", "1.0.51", "VI Emotes"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "vi-emotes-pose", "1.0.59", "VI Emotes"); st != VISE_OK)
         return st;
     g.host = api;
     g.self_pid = GetCurrentProcessId();
